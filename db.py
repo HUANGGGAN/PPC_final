@@ -28,9 +28,15 @@ def init_customer_db(connection: sqlite3.Connection) -> None:
             name TEXT NOT NULL,
             registration_date TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
-            purchases TEXT NOT NULL
+            purchases TEXT NOT NULL,
+            vendor TEXT NOT NULL DEFAULT ''
         )"""
     )
+    # Databases created before the vendor column existed get it added; their
+    # old rows keep an empty vendor and are skipped by the leak simulation.
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(customers)")}
+    if "vendor" not in columns:
+        connection.execute("ALTER TABLE customers ADD COLUMN vendor TEXT NOT NULL DEFAULT ''")
     connection.commit()
 
 
@@ -48,11 +54,22 @@ def init_mail_db(connection: sqlite3.Connection) -> None:
             html_body TEXT NOT NULL DEFAULT '',
             received_at TEXT NOT NULL,
             fetched_at TEXT NOT NULL,
-            raw_json TEXT NOT NULL
+            raw_json TEXT NOT NULL,
+            headers_json TEXT NOT NULL DEFAULT '',
+            truth_json TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS captured_emails_received
             ON captured_emails(received_at DESC, id DESC);"""
     )
+    # headers_json: every header except X-PPC-*, as {name: [values]}.
+    # truth_json: only the X-PPC-* ground-truth headers, for scoring.
+    # '' means not fetched yet (rows captured before headers were saved).
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(captured_emails)")}
+    for column in ("headers_json", "truth_json"):
+        if column not in columns:
+            connection.execute(
+                f"ALTER TABLE captured_emails ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+            )
     connection.commit()
 
 
@@ -73,8 +90,41 @@ def load_customers(path: str | Path = DEFAULT_CUSTOMERS_DB) -> list[dict]:
     for row in rows:
         customer = dict(row)
         customer["purchases"] = json.loads(customer["purchases"])
+        customer.setdefault("vendor", "")  # pre-vendor databases opened read-only
         customers.append(customer)
     return customers
+
+
+def _analysis_message(row: sqlite3.Row) -> dict:
+    """Decode a captured row for analysis, without the ground truth.
+
+    The X-PPC-* headers stay out of what analysis code sees; read them only
+    through ground_truth_headers() when scoring.
+    """
+    message = dict(row)
+    message["recipients"] = json.loads(message["recipients"])
+    message["headers"] = json.loads(message.get("headers_json") or "{}")
+    message.pop("headers_json", None)
+    message.pop("truth_json", None)
+    return message
+
+
+def all_messages(path: str | Path = DEFAULT_EMAILS_DB) -> list[dict]:
+    """Read every captured message, oldest received first, for analysis."""
+    with closing(_read_connection(path)) as connection:
+        rows = connection.execute(
+            "SELECT * FROM captured_emails ORDER BY received_at, id"
+        ).fetchall()
+    return [_analysis_message(row) for row in rows]
+
+
+def ground_truth_headers(path: str | Path = DEFAULT_EMAILS_DB) -> dict[str, dict]:
+    """Map each Mailpit ID to its X-PPC-* headers. For scoring only."""
+    with closing(_read_connection(path)) as connection:
+        rows = connection.execute(
+            "SELECT mailpit_id, truth_json FROM captured_emails"
+        ).fetchall()
+    return {row["mailpit_id"]: json.loads(row["truth_json"] or "{}") for row in rows}
 
 
 def latest_messages(
@@ -88,9 +138,4 @@ def latest_messages(
             "SELECT * FROM captured_emails ORDER BY received_at DESC, id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    messages = []
-    for row in rows:
-        message = dict(row)
-        message["recipients"] = json.loads(message["recipients"])
-        messages.append(message)
-    return messages
+    return [_analysis_message(row) for row in rows]

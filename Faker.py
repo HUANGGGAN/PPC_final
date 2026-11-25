@@ -18,6 +18,7 @@ from db import (
     connect_database,
     init_customer_db,
 )
+from vendors import VENDOR_IDS
 
 
 EMAIL_DOMAINS = ("gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com")
@@ -50,6 +51,8 @@ def make_customer(fake, rng, now):
         "registration_date": registration_date.isoformat(),
         "email": f"ppc.{fake.uuid4().replace('-', '')}@{rng.choice(EMAIL_DOMAINS)}",
         "purchases": purchases,
+        # Each canary address is given to exactly one vendor.
+        "vendor": rng.choice(VENDOR_IDS),
     }
 
 
@@ -76,10 +79,10 @@ def generate_customers(count=100, db_path=DEFAULT_CUSTOMERS_DB,
                 if customer["email"] in existing:
                     continue
                 cursor = connection.execute(
-                    "INSERT INTO customers (name, registration_date, email, purchases) "
-                    "VALUES (?, ?, ?, ?)",
+                    "INSERT INTO customers (name, registration_date, email, purchases, vendor) "
+                    "VALUES (?, ?, ?, ?, ?)",
                     (customer["name"], customer["registration_date"], customer["email"],
-                     json.dumps(customer["purchases"], ensure_ascii=False)),
+                     json.dumps(customer["purchases"], ensure_ascii=False), customer["vendor"]),
                 )
                 customer["id"] = cursor.lastrowid
                 generated.append(customer)

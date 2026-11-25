@@ -2,6 +2,10 @@
 
 Mailpit API reference: https://mailpit.axllent.org/docs/api-v1/
 Fetching message details marks the corresponding Mailpit message as read.
+
+The message summary converts Date to UTC and leaves out headers such as
+X-Mailer, so the full headers are fetched separately. X-PPC-* ground-truth
+headers are split off into their own column, which analysis code never reads.
 """
 
 from __future__ import annotations
@@ -55,6 +59,40 @@ def _text(payload: dict, key: str) -> str:
     return value
 
 
+TRUTH_PREFIX = "x-ppc-"
+
+
+def split_headers(headers: dict) -> tuple[dict, dict]:
+    """Split Mailpit's {name: [values]} headers into (analysis, ground truth).
+
+    Mailpit canonicalises names (X-PPC-Leak arrives as X-Ppc-Leak), so the
+    ground-truth prefix is matched case-insensitively.
+    """
+    if not isinstance(headers, dict) or any(
+        not isinstance(values, list) or any(not isinstance(v, str) for v in values)
+        for values in headers.values()
+    ):
+        raise CaptureError("Mailpit headers must map names to lists of text")
+    analysis, truth = {}, {}
+    for name, values in headers.items():
+        (truth if name.lower().startswith(TRUTH_PREFIX) else analysis)[name] = values
+    return analysis, truth
+
+
+def _fetch_headers(session: requests.Session, base_url: str, mailpit_id: str, timeout: float):
+    """Return (analysis_json, truth_json), or None if the message was deleted."""
+    try:
+        headers = _get_json(
+            session, f"{base_url}/api/v1/message/{quote(mailpit_id, safe='')}/headers", timeout
+        )
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            return None
+        raise
+    analysis, truth = split_headers(headers)
+    return json.dumps(analysis, ensure_ascii=False), json.dumps(truth, ensure_ascii=False)
+
+
 def _message_row(summary: dict, detail: dict) -> tuple:
     mailpit_id = summary["ID"]
     if detail.get("ID", mailpit_id) != mailpit_id:
@@ -103,9 +141,11 @@ def capture_mail(
 ) -> int:
     """Scan all pages and return the number of newly stored messages.
 
-    Existing Mailpit IDs are skipped. Each insert is committed separately, so a
-    failed request can be retried without losing earlier progress or duplicating
-    mail. A supplied session remains open for the caller to reuse.
+    Existing Mailpit IDs are skipped; rows saved before headers were captured
+    get their headers filled in while the message is still in Mailpit. Each
+    write is committed separately, so a failed request can be retried without
+    losing earlier progress or duplicating mail. A supplied session remains
+    open for the caller to reuse.
     """
     parsed = urlsplit(base_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -137,9 +177,19 @@ def capture_mail(
                 if not isinstance(summary, dict) or not isinstance(summary.get("ID"), str) or not summary["ID"]:
                     raise CaptureError("Mailpit message summary is missing its ID")
                 mailpit_id = summary["ID"]
-                if conn.execute(
-                    "SELECT 1 FROM captured_emails WHERE mailpit_id = ?", (mailpit_id,)
-                ).fetchone():
+                existing = conn.execute(
+                    "SELECT headers_json FROM captured_emails WHERE mailpit_id = ?", (mailpit_id,)
+                ).fetchone()
+                if existing:
+                    if not existing["headers_json"]:
+                        headers = _fetch_headers(session, base_url, mailpit_id, timeout)
+                        if headers:
+                            with conn:
+                                conn.execute(
+                                    "UPDATE captured_emails SET headers_json = ?, truth_json = ? "
+                                    "WHERE mailpit_id = ?",
+                                    (*headers, mailpit_id),
+                                )
                     continue
                 try:
                     detail = _get_json(
@@ -153,15 +203,18 @@ def capture_mail(
                         continue
                     raise
                 row = _message_row(summary, detail)
+                headers = _fetch_headers(session, base_url, mailpit_id, timeout)
+                if headers is None:
+                    continue  # deleted between fetching the details and the headers
                 with conn:
                     cursor = conn.execute(
                         """INSERT INTO captured_emails (
                             mailpit_id, message_id, sender_name, sender_email,
                             recipients, subject, text_body, html_body,
-                            received_at, fetched_at, raw_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            received_at, fetched_at, raw_json, headers_json, truth_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(mailpit_id) DO NOTHING""",
-                        row,
+                        row + headers,
                     )
                     inserted += cursor.rowcount
             offset += len(messages)
