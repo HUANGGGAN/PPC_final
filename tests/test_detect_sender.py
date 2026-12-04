@@ -5,65 +5,40 @@ from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
-import random
 import tempfile
 import unittest
 
 import DetectSender
 import SendMail
 from db import connect_database, init_mail_db
-from test_detect_leak import sample_customers
-
-
-def captured(message, number=0):
-    """Shape an EmailMessage like a row CatchMail.py stores, headers included.
-
-    Returns (row, true attacker); X-PPC-* headers are left out of the row just
-    as CatchMail.py moves them to truth_json.
-    """
-    headers = {}
-    for name, value in message.items():
-        if not name.lower().startswith("x-ppc-"):
-            headers.setdefault(name, []).append(str(value))
-    sender = message["From"].addresses[0]
-    recipient = message["To"].addresses[0]
-    row = {
-        "mailpit_id": str(number),
-        "message_id": str(message["Message-ID"]).strip("<>"),
-        "sender_name": sender.display_name,
-        "sender_email": sender.addr_spec,
-        "recipients": [{"Name": recipient.display_name, "Address": recipient.addr_spec}],
-        "subject": str(message["Subject"]),
-        "text_body": message.get_content(),
-        "html_body": "",
-        "received_at": "2026-11-22T00:00:00+00:00",
-        "headers": headers,
-    }
-    return row, str(message["X-PPC-Attacker"])
-
-
-def simulate(seed, leaks=3):
-    _, planned = SendMail.simulate_leaks(sample_customers(), random.Random(seed), leaks, "t")
-    rows, labels = [], []
-    for number, (record, attacker_id, leak_id, template_id) in enumerate(planned):
-        row, label = captured(SendMail.build_message(record, template_id, attacker_id, leak_id), number)
-        rows.append(row)
-        labels.append(label)
-    return rows, labels
+from fixtures import captured, full_record, pick, sample_customers, simulate, truth
 
 
 class SenderFeatureTests(unittest.TestCase):
     def test_features_come_from_headers_and_links(self):
-        record = sample_customers()[0]
+        record = full_record(pick(sample_customers(), "bluewhale", "buyer"))
         sent_at = datetime(2026, 11, 22, tzinfo=timezone.utc)
-        row, _ = captured(SendMail.build_message(record, "refund-verification", "attacker-a", sent_at=sent_at))
-        features = DetectSender.sender_features(row)
+        message = SendMail.build_message(record, "refund-verification", "attacker-a", cta="link", sent_at=sent_at)
+        features = DetectSender.sender_features(captured(message))
         self.assertEqual(features["reply_to"], {"refund-desk@quickmail-a.test"})
         self.assertEqual(features["message_id_domain"], {"mx1.quickmail-a.test"})
         self.assertEqual(features["link_domains"], {"bluewhale-secure-pay.test"})
         self.assertEqual(features["from_address"], {"service@bluewhale-help.test"})
         self.assertTrue(features["x_mailer"].startswith("PHPMailer"))
         self.assertEqual(features["utc_offset"], "+08:00")
+
+    def test_call_back_numbers_and_line_ids_are_features_but_canary_phones_are_not(self):
+        customers = sample_customers()
+        record = full_record(pick(customers, "bluewhale", "buyer"))
+        by_phone = captured(SendMail.build_message(record, "installment-cancellation", "attacker-a", cta="callback"))
+        by_line = captured(SendMail.build_message(record, "installment-cancellation", "attacker-a", cta="line"))
+        self.assertEqual(DetectSender.sender_features(by_phone)["callback_numbers"], {"02-0000-0101"})
+        self.assertEqual(DetectSender.sender_features(by_line)["line_ids"], {"@shop-care-01"})
+        quoted = dict(by_phone, text_body=by_phone["text_body"] + f" 您的電話 {record['phone']}")
+        exclude = DetectSender.canary_phones(customers)
+        self.assertIn(record["phone"], DetectSender.sender_features(quoted)["callback_numbers"])
+        self.assertEqual(DetectSender.sender_features(quoted, exclude)["callback_numbers"], {"02-0000-0101"})
+        self.assertEqual(DetectSender.sender_features({"text_body": "寄給 a@b.test", "headers": {}})["line_ids"], set())
 
     def test_missing_headers_give_empty_features(self):
         features = DetectSender.sender_features({"sender_email": "", "headers": {}})
@@ -83,26 +58,27 @@ class SenderFeatureTests(unittest.TestCase):
 
 class SenderGroupingTests(unittest.TestCase):
     def test_groups_match_true_attackers(self):
+        customers = sample_customers()
         for seed in range(30):
-            rows, labels = simulate(seed)
+            _, _, planned, rows, _ = simulate(seed, customers, leaks=3)
+            labels = [item["attacker"] for item in planned]
             groups = DetectSender.group_senders(rows)
-            scores = DetectSender.score(groups, labels)
-            self.assertEqual(scores, {"precision": 1.0, "recall": 1.0}, f"seed {seed}")
+            self.assertEqual(DetectSender.score(groups, labels), {"precision": 1.0, "recall": 1.0}, f"seed {seed}")
             self.assertEqual(len(groups), len(set(labels)))
 
-    def test_impersonator_of_two_vendors_is_one_sender(self):
+    def test_impersonator_of_two_brands_is_one_sender(self):
         customers = sample_customers()
-        bluewhale = next(c for c in customers if c["vendor"] == "bluewhale")
-        galaxymall = next(c for c in customers if c["vendor"] == "galaxymall")
+        blue = full_record(pick(customers, "bluewhale", "buyer"))
+        galaxy = full_record(pick(customers, "galaxymall", "buyer"))
         rows = [
-            captured(SendMail.build_message(bluewhale, "refund-verification", "attacker-a"), 0)[0],
-            captured(SendMail.build_message(galaxymall, "installment-cancellation", "attacker-a"), 1)[0],
-            captured(SendMail.build_message(galaxymall, "account-security", "attacker-b"), 2)[0],
+            captured(SendMail.build_message(blue, "refund-verification", "attacker-a", cta="link"), 0),
+            captured(SendMail.build_message(galaxy, "installment-cancellation", "attacker-a", cta="callback"), 1),
+            captured(SendMail.build_message(galaxy, "account-security", "attacker-b"), 2),
         ]
-        # Different From address and link domain per vendor...
+        # Different From address per brand, and one message has no link at all...
         a0, a1 = DetectSender.sender_features(rows[0]), DetectSender.sender_features(rows[1])
         self.assertFalse(a0["from_address"] & a1["from_address"])
-        self.assertFalse(a0["link_domains"] & a1["link_domains"])
+        self.assertEqual(a1["link_domains"], set())
         # ...but the reused Reply-To and Message-ID domain tie them together.
         self.assertEqual(DetectSender.group_senders(rows), [[0, 1], [2]])
         reports = DetectSender.describe_groups(rows, [[0, 1], [2]], customers)
@@ -116,21 +92,21 @@ class SenderGroupingTests(unittest.TestCase):
         self.assertEqual(DetectSender.score([[0], [1], [2], [3]], labels), {"precision": 1.0, "recall": 0.0})
 
     def test_command_line_scores_against_saved_truth(self):
-        rows, labels = simulate(4)
+        _, _, planned, rows, messages = simulate(4, leaks=3)
+        labels = [item["attacker"] for item in planned]
         with tempfile.TemporaryDirectory() as directory:
             emails_db = Path(directory) / "emails.db"
             with closing(connect_database(emails_db)) as connection:
                 init_mail_db(connection)
-                for row, label in zip(rows, labels):
+                for row, message in zip(rows, messages):
                     connection.execute(
                         "INSERT INTO captured_emails (mailpit_id, message_id, sender_email, recipients, "
                         "subject, text_body, received_at, fetched_at, raw_json, headers_json, truth_json) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?)",
                         (row["mailpit_id"], row["message_id"], row["sender_email"],
-                         json.dumps(row["recipients"]), row["subject"], row["text_body"],
+                         json.dumps(row["recipients"], ensure_ascii=False), row["subject"], row["text_body"],
                          row["received_at"], row["received_at"],
-                         json.dumps(row["headers"], ensure_ascii=False),
-                         json.dumps({"X-Ppc-Attacker": [label]})),
+                         json.dumps(row["headers"], ensure_ascii=False), json.dumps(truth(message))),
                     )
                 connection.commit()
             output = io.StringIO()
@@ -139,7 +115,8 @@ class SenderGroupingTests(unittest.TestCase):
                                           "--customers-db", str(Path(directory) / "none.db"), "--truth"])
             self.assertEqual(code, 0)
             text = output.getvalue()
-            self.assertIn(f"from {len(set(labels))} sender group(s)", text)
+            self.assertIn(f"from {len(set(labels))} related sending-source group(s)", text)
+            self.assertIn("not proof of one person", text)
             self.assertIn("pairwise precision 100%, recall 100%", text)
 
 

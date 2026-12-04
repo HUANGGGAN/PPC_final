@@ -37,7 +37,8 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from db import DATA_DIR, DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, load_customers
+from db import (DATA_DIR, DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages,
+                ground_truth_headers, load_customers)
 from vendors import VENDORS
 
 
@@ -76,11 +77,16 @@ def find_canary_hits(messages, customers):
 
 
 def quoted_purchases(text, customer):
-    """The customer's real purchases whose ID and time both appear in the text."""
-    return [
-        purchase for purchase in customer.get("purchases") or []
-        if purchase["ID"] in text and purchase["bought_time"] in text
-    ]
+    """The customer's real purchases whose item ID and order date both appear in the text.
+
+    The date may be written 2026-03-18 or 2026/03/18.
+    """
+    quoted = []
+    for purchase in customer.get("purchases") or []:
+        day = purchase["bought_time"][:10]
+        if purchase["ID"] in text and (day in text or day.replace("-", "/") in text):
+            quoted.append(purchase)
+    return quoted
 
 
 def attribute_leaks(messages, customers):
@@ -111,6 +117,10 @@ def attribute_leaks(messages, customers):
             text = _message_text(message)
             if customer["name"] and customer["name"] in text:
                 fields.add("name")
+            for purchase in customer.get("purchases") or []:
+                recipient = purchase.get("recipient_name")
+                if recipient and recipient != customer["name"] and recipient in text:
+                    fields.add("recipient")  # a gift recipient only the shipping side knows
             for purchase in quoted_purchases(text, customer):
                 fields.add("orders")
                 if _day(purchase["bought_time"]) > leak_after:
@@ -171,24 +181,58 @@ def load_truth(path):
     return runs
 
 
-def evaluate(reports, runs):
-    """Score the reports against the true leaks; returns one row per true leak.
+def _leak_brands(leak):
+    """Brands a true leak exposed; first-version logs name a single vendor."""
+    return leak.get("brands") or [leak["vendor"]]
 
-    A report merges all leaks at its vendor, so when the truth has several
-    leaks at one vendor, their rows say "merged" and their window and fields
-    are not scored (None) rather than scored against the wrong event.
+
+def _has_items(leak):
+    if "has_items" in leak:
+        return leak["has_items"]
+    return leak.get("fields") == "orders"  # first-version logs
+
+
+def delivered_pairs(messages, customers, truth_headers):
+    """(leak ID, brand) pairs that really received phishing, from the saved ground truth.
+
+    For scoring only: a brand whose canaries got no mail from a leak yet (for
+    example, its wave was not sent) cannot be detected and is not counted missed.
+    """
+    brand_of = {c["email"].lower(): c.get("vendor") or "" for c in customers}
+    pairs = set()
+    for message in messages:
+        truth = {k.lower(): v for k, v in truth_headers.get(message["mailpit_id"], {}).items()}
+        leak = (truth.get("x-ppc-leak") or [""])[0]
+        for recipient in message.get("recipients") or []:
+            brand = brand_of.get((recipient.get("Address") or "").lower())
+            if leak and brand:
+                pairs.add((leak, brand))
+    return pairs
+
+
+def evaluate(reports, runs, delivered=None):
+    """Score the reports against the true leaks; one row per leak and exposed brand.
+
+    A supplier leak exposes several brands, and each gets its own row. A report
+    merges all leaks at its brand, so a brand exposed by several true leaks has
+    rows that say "merged" and are not scored (None) rather than scored against
+    the wrong event. With delivered (see delivered_pairs), rows say whether
+    that brand's canaries received the leak's phishing at all.
     """
     by_vendor = {report["vendor"]: report for report in reports}
     leaks = [leak for run in runs for leak in run["leaks"]]
     leaks_per_vendor = {}
     for leak in leaks:
-        leaks_per_vendor[leak["vendor"]] = leaks_per_vendor.get(leak["vendor"], 0) + 1
+        for brand in _leak_brands(leak):
+            leaks_per_vendor[brand] = leaks_per_vendor.get(brand, 0) + 1
     rows = []
-    for leak in leaks:
-        report = by_vendor.get(leak["vendor"])
-        row = {"leak_id": leak["leak_id"], "vendor": leak["vendor"],
-               "leak_date": leak["leak_date"], "detected": report is not None,
-               "merged": leaks_per_vendor[leak["vendor"]] > 1,
+    for leak, brand in ((leak, brand) for leak in leaks for brand in _leak_brands(leak)):
+        report = by_vendor.get(brand)
+        row = {"leak_id": leak["leak_id"], "vendor": brand,
+               "source": leak.get("source", brand), "leak_date": leak["leak_date"],
+               "reached": None if delivered is None else (leak["leak_id"], brand) in delivered,
+               "detected": report is not None,
+               "merged": leaks_per_vendor[brand] > 1,
                "certain_window_ok": None, "likely_window_ok": None, "fields_ok": None}
         if report and not row["merged"]:
             truth = date.fromisoformat(leak["leak_date"])
@@ -201,7 +245,7 @@ def evaluate(reports, runs):
                 report["likely_before"] is None
                 or truth < date.fromisoformat(report["likely_before"])
             )
-            row["fields_ok"] = ("orders" in report["fields"]) == (leak["fields"] == "orders")
+            row["fields_ok"] = ("orders" in report["fields"]) == _has_items(leak)
         rows.append(row)
     false_alarms = sorted(set(by_vendor) - set(leaks_per_vendor))
     return rows, false_alarms
@@ -239,9 +283,14 @@ def print_report(reports, summary):
 def print_evaluation(rows, false_alarms):
     print("\nCompared with the simulation ground truth:")
     for row in rows:
-        if not row["detected"]:
-            print(f"  {row['leak_id']} {row['vendor']} ({row['leak_date']}): MISSED")
+        label = f"  {row['leak_id']} via {row['source']} -> {row['vendor']} ({row['leak_date']})"
+        if row["reached"] is False:
+            print(f"{label}: no phishing from this leak reached this brand's canaries yet (not scorable)")
             continue
+        if not row["detected"]:
+            print(f"{label}: MISSED")
+            continue
+        row = dict(row, leak_id=f"{row['leak_id']} via {row['source']} ->")
         if row["merged"]:
             print(
                 f"  {row['leak_id']} {row['vendor']} ({row['leak_date']}): detected; not scored, "
@@ -270,7 +319,10 @@ def main(argv=None):
         reports, summary = attribute_leaks(all_messages(args.emails_db), load_customers(args.customers_db))
         print_report(reports, summary)
         if args.truth:
-            print_evaluation(*evaluate(reports, load_truth(args.truth)))
+            messages = all_messages(args.emails_db)
+            delivered = delivered_pairs(messages, load_customers(args.customers_db),
+                                        ground_truth_headers(args.emails_db))
+            print_evaluation(*evaluate(reports, load_truth(args.truth), delivered))
     except (OSError, sqlite3.Error, ValueError, KeyError) as error:
         print(f"Could not analyse leaks: {error}", file=sys.stderr)
         return 1

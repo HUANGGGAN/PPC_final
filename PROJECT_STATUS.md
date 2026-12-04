@@ -1,41 +1,44 @@
-# CanaryOrder 目前進度（第一版）
+# CanaryOrder 目前進度
 
 > 給隊友看的說明：每個檔案在做什麼、目前完成了哪些流程、怎麼執行、結果和限制。
-> 下一版的設計在 [DESIGN.md](DESIGN.md)。英文的安裝和執行細節在 [README.md](README.md)。
+> 設計和各階段的進度在 [DESIGN.md](DESIGN.md)。英文的安裝和執行細節在 [README.md](README.md)。
+
+**目前階段**：DESIGN.md 的 **M1–M5 已完成**：品牌和供應商、四種誘餌、供應商外洩、話術拆成三個部分、分波寄送、可能來源推論和跨品牌聯防通知、**事件層、中文儀表板、一鍵 Demo**。
 
 ## 一句話說明
 
-電商品牌在自己的會員資料裡**放入誘餌客戶**（canary）。誘餌是不存在的人，
-所以一旦有詐騙信寄到誘餌的信箱，就代表品牌的資料**已經流出去，而且正在被利用**。
-系統接著分析這些詐騙信：
-
-1. **讀信**：收到哪些詐騙信。
-2. **誰洩漏的**：哪家品牌的誘餌被打到，大約什麼時候外洩。
-3. **寄件來源**：哪些信來自相關的寄件來源。
-4. **話術**：哪些信使用相似的詐騙話術。
+電商品牌在自己的會員和訂單資料裡**放入誘餌客戶**（canary）。誘餌是不存在的人，
+所以一旦有詐騙信寄到誘餌的信箱，就代表資料**已經流出去，而且正在被利用**。
+資料不只放在品牌那裡，也會存在它的**開店平台、金流、物流**，任何一方外洩都可能讓誘餌被打到。
+系統接著分析這些詐騙信：讀信、哪個品牌被打到、**可能是哪一方外洩**、該提醒哪些品牌、寄件來源、相似話術。
 
 ## 目前完成的流程
 
 ```
- ① Faker.py          產生誘餌客戶（每個客戶屬於一個品牌）
+ ① Faker.py          產生誘餌：5 個品牌 × 4 種誘餌，每筆訂單都有平台、金流、物流各自的編號和時間
       │               → data/customers.db、data/emails.txt
       ▼
- ② SendMail.py       模擬：某些品牌在某天外洩 → 攻擊者買到資料 → 寄詐騙信
-      │               → 寄到本機 Mailpit（SMTP 1025）
-      │               → 標準答案記在 data/scenarios.jsonl
+ ② SendMail.py       模擬：品牌或供應商外洩（只外洩該方持有的欄位）→ 攻擊者買資料
+      │               → 依手上的資料挑話術（故事和管道自己選）→ 分波寄信
+      │               → 寄到本機 Mailpit（SMTP 1025）；標準答案寫入 scenarios.jsonl 和 --plan 檔
       ▼
- ③ Mailpit           本機的假信箱伺服器，攔下所有信，不會寄到外面
-      │               （網頁 http://localhost:8025）
+ ③ Mailpit           本機的假信箱伺服器，攔下所有信，不會寄到外面（網頁 http://localhost:8025）
       ▼
- ④ CatchMail.py      從 Mailpit API 抓信，存進 data/emails.db（含完整標頭）
+ ④ CatchMail.py      從 Mailpit API 抓信，存進 data/emails.db（含完整標頭，標準答案另外存放）
       │
-      ├──► ⑤ Display.py        Streamlit 頁面，顯示最新 10 封信（讀信）
-      ├──► ⑥ DetectLeak.py     哪家品牌外洩、外洩時間範圍、外洩了哪些欄位
-      ├──► ⑦ DetectSender.py   依標頭和連結，把信分成寄件來源關聯群組
-      └──► ⑧ DetectSimilar.py  依內容，把信分成相似話術群組，並和寄件來源交叉比對
+      ├──► ⑤ Display.py        Streamlit 讀信頁面，顯示最新 10 封
+      ├──► ⑥ DetectLeak.py     哪個品牌的誘餌被打到、外洩時間範圍、外洩了哪些欄位
+      ├──► ⑦ DetectSource.py   可能是品牌本身還是哪一家供應商外洩、跨品牌聯防通知
+      ├──► ⑧ DetectSender.py   寄件來源關聯群組（依標頭、連結、回撥電話、LINE ID）
+      └──► ⑨ DetectSimilar.py  相似話術群組，並和寄件來源交叉比對
+                 │
+                 ▼
+ ⑩ incidents.py     事件層：用 Mailpit ID 把 ⑥–⑨ 關聯成「一個可能來源 = 一個事件」，產生建議行動和事件報告
+      ▼
+ ⑪ Dashboard.py     中文儀表板：事件總覽 → 事件詳情 → 寄件來源與話術 → 供應商調查 → 原始信件；可切換「觀看身分」
 ```
 
-①–⑧ 全部都**實際透過 Mailpit 跑過**，也都有自動測試（47 個，全部通過）。
+`run_demo.py` 一個指令跑完 ①–⑦。①–⑪ 全部都**實際透過 Mailpit 和瀏覽器跑過**。自動測試共 85 個，全部通過。
 
 ## 每個檔案在做什麼
 
@@ -43,38 +46,45 @@
 
 | 檔案 | 做什麼 | 讀入 | 輸出 |
 |---|---|---|---|
-| `vendors.py` | 定義 5 個**虛構**品牌（藍鯨購物、星河商城、楓葉選物、晨光生活、海豚 3C） | — | 給其他程式匯入 |
+| `vendors.py` | 定義**虛構**的 5 個品牌和 6 家供應商（平台 X/Y、金流 P/Q、物流 L/M）、品牌和供應商的固定對應表、每一方持有哪些欄位（`HOLDINGS`）、四種誘餌各自被哪些角色看到（`CANARY_KINDS`） | — | 給其他程式匯入 |
 | `db.py` | 所有 SQLite 資料表的定義和讀取函式；舊資料庫會自動補上新欄位 | — | 給其他程式匯入 |
-| `Faker.py` | 產生誘餌客戶：姓名、註冊日期、email、購買紀錄、所屬品牌 | — | `data/customers.db`、`data/emails.txt` |
-| `SendMail.py` | **模擬攻擊者**：挑幾個品牌在某天外洩；3 個攻擊者各自買資料，用自己的寄件設定和 4 種話術寄信。`--dry-run` 只印出計畫 | `customers.db` | 寄到 Mailpit；標準答案寫入 `data/scenarios.jsonl` |
-| `CatchMail.py` | 從 Mailpit 抓信並存檔，不會重複存；`--watch` 會持續抓取。標準答案標頭（`X-PPC-*`）會**另外存放**，分析程式讀不到 | Mailpit API | `data/emails.db` |
+| `Faker.py` | 產生誘餌客戶：所屬品牌、誘餌種類、姓名、電話、email、註冊日；以及訂單：商品、金額、付款方式、平台訂單編號、金流交易序號、物流託運單號、收件人、地址、下單／付款／出貨時間 | — | `data/customers.db`、`data/emails.txt` |
+| `SendMail.py` | **模擬外洩和攻擊者**：品牌或供應商在某天外洩；3 個攻擊者各自用自己的寄件設定、回撥電話、LINE ID，從 8 份話術（每份 2–3 個改寫版本）中挑資料足夠的來寄；依品牌分波寄送。`--source` 指定外洩來源，`--plan` 和 `--wave` 分波寄送，`--dry-run` 只印出計畫 | `customers.db` | 寄到 Mailpit；標準答案寫入 `scenarios.jsonl` 和 `--plan` 檔 |
+| `CatchMail.py` | 從 Mailpit 抓信並存檔，不會重複存；`--watch` 會持續抓取。標準答案標頭（`X-PPC-*`）另外存放，分析程式讀不到 | Mailpit API | `data/emails.db` |
 | `Display.py` | Streamlit 讀信頁面，每 5 秒更新，顯示最新 10 封 | `emails.db` | 網頁 http://localhost:8501 |
-| `DetectLeak.py` | **誰洩漏的**：把收件人對應到誘餌 → 品牌；推估外洩時間（強、弱證據分級，並檢查矛盾）；判斷外洩的欄位。`--truth` 會計分 | `customers.db`、`emails.db` | 文字報告 |
-| `DetectSender.py` | **寄件來源**：用 Reply-To、Message-ID 網域、連結網域、From、Return-Path（強特徵），以及 X-Mailer、時區（弱特徵）分組。`--truth` 會計分 | `emails.db` | 文字報告 |
-| `DetectSimilar.py` | **話術**：把姓名、網址、日期、SKU 等換成佔位符號後，用 3 字片段的 Jaccard 相似度分群；並列出寄件來源和話術的交叉表。`--like <ID>` 可以找出和某封信最像的信。`--truth` 會計分 | `emails.db` | 文字報告 |
+| `DetectLeak.py` | **哪個品牌的誘餌被打到**：推估外洩時間（強、弱證據分級，並檢查矛盾）、外洩的欄位（姓名、訂單、送禮收件人）。`--truth` 會計分，還沒收到信的品牌不算漏報 | `customers.db`、`emails.db` | 文字報告 |
+| `DetectSource.py` | **可能來源和聯防通知**：用誘餌種類、信中欄位、共用供應商，推論是品牌本身還是平台、金流、物流外洩；外洩時間依角色計算；提醒使用同一家供應商、但還沒被打到的品牌。每則提醒都會註明依據，並列出「也可能是各自外洩」。`--truth` 會計分 | `customers.db`、`emails.db` | 文字報告 |
+| `DetectSender.py` | **寄件來源關聯群組**（共用基礎設施，不代表同一個人）：強特徵是 Reply-To、Message-ID 網域、連結網域、**回撥電話、LINE ID**（誘餌自己的電話會排除）、From、Return-Path；弱特徵是 X-Mailer、時區。`--truth` 會計分 | `emails.db` | 文字報告 |
+| `incidents.py` | **事件層**：每個可能來源就是一個事件，用 Mailpit ID 把命中品牌、寄件來源、話術關聯起來；依規則產生建議行動（聯絡哪家供應商、保存證據、通報 165、評估通知會員、發出聯防通知）；匯出 Markdown 事件報告 | 各分析程式 | 給儀表板使用 |
+| `Dashboard.py` | **中文儀表板**（給沒有資安背景的老闆看）：5 個分頁；側邊欄可切換「觀看身分」為營運中心或某個品牌，品牌只看得到自己的事件和聯防通知；可下載事件報告；勾選後可顯示模擬評分。信件內容只以純文字顯示 | `customers.db`、`emails.db` | 網頁 http://localhost:8501 |
+| `run_demo.py` | **一鍵 Demo**：產生誘餌 → 寄第一波 → 收信 → 推論來源；`--wave 2` 寄第二波；`--reset` 重來；`--clear-mailpit` 清空 Mailpit | — | `demo/` 資料夾 |
+| `DetectSimilar.py` | **相似話術群組**：把姓名、地址、金額、編號、日期換成佔位符號，聯絡方式那一句換成 `<CTA>`，再用 3 字片段的 Jaccard 相似度分群；列出寄件來源和話術的交叉表；每群顯示**最低相似度**，串接造成的群會標示 `CHAINED`。`--like <ID>` 可以找出和某封信最像的信。`--truth` 會計分 | `emails.db`、`customers.db` | 文字報告 |
 
 ### 測試（`tests/`）
 
 | 檔案 | 測什麼 |
 |---|---|
+| `fixtures.py` | **共用的測試資料**：每個品牌、每種誘餌都有的客戶，以及把信轉成 CatchMail 存檔格式的工具 |
 | `test_db.py` | 資料庫讀取、最新 10 封的排序 |
-| `test_generate_send.py` | 產生誘餌、品牌欄位、外洩模擬（只外洩在外洩日之前註冊的人）、寄信 |
+| `test_generate_send.py` | 供應商對應表的性質、誘餌和訂單的編號和時間、每一方只外洩自己持有的資料、供應商外洩會影響所有使用它的品牌、話術需要的欄位、故事不受外洩來源限制、分波寄送和 `--plan` |
 | `test_catch_mail.py` | 抓信、分頁、不重複存、標頭和標準答案分開存放 |
-| `test_detect_leak.py` | 外洩判斷、時間區間、矛盾檢查、同一品牌多次外洩 |
-| `test_detect_sender.py` | 特徵抽取、分組、冒充多個品牌的攻擊者仍被分在同一組 |
-| `test_detect_similar.py` | 正規化、相似度、分群和模板吻合 |
+| `test_detect_leak.py` | 外洩判斷、時間區間、矛盾檢查、同一品牌被多次外洩、尚未收到信的品牌、送禮收件人 |
+| `test_detect_source.py` | 證據**從不排除真正的來源**（180 次模擬）、誘餌種類和欄位的排除規則、依角色的時間、單一外洩一定推論正確或並列、第一波後提醒還沒被打到的品牌、只有一個品牌被打到時標示「無法區分」 |
+| `test_detect_sender.py` | 特徵抽取（含回撥電話、LINE ID、排除誘餌電話）、分組、冒充多個品牌的攻擊者仍被分在同一組 |
+| `test_incidents.py` | 事件用 Mailpit ID 正確關聯所有分析、品牌視角、建議行動和報告；**用 Streamlit AppTest 實際執行儀表板**的各種視角 |
+| `test_detect_similar.py` | 佔位符號、`<CTA>`、網址後面接中文、複製的信會被分在一起、**改寫認不出來**（已知限制）、串接檢查 |
 
 ### 文件和其他
 
 | 檔案 | 內容 |
 |---|---|
 | `PROJECT_STATUS.md` | 這份文件 |
-| `DESIGN.md` | **下一版的設計**：品牌和供應商（平台、金流、物流）、四種誘餌、跨品牌聯防、事件層、儀表板 |
+| `DESIGN.md` | 設計：品牌和供應商、四種誘餌、話術的三個部分、分析、事件層、儀表板，以及**各階段的進度** |
 | `README.md` | 英文的安裝、執行、資料格式說明 |
 | `final.md`、`Setup.md` | 最初的架構筆記 |
 | `midterm_proposal.pdf` | 期中提案 |
 | `requirements.txt` | Python 套件：Faker、requests、streamlit |
-| `data/` | 範例資料。**注意：這是舊格式**（客戶沒有品牌欄位），請依下面的步驟重新產生 |
+| `data/` | 範例資料。**注意：這是第一版之前的舊格式**，請依下面的步驟重新產生 |
 
 ## 怎麼執行
 
@@ -114,23 +124,59 @@ docker run -d --name mailpit -p 127.0.0.1:8025:8025 -p 127.0.0.1:1025:1025 axlle
 docker start mailpit
 ```
 
-### 3. 跑完整流程
-
-建議用新的資料檔，避免和 `data/` 裡的舊格式混在一起：
+### 3. 一鍵 Demo（建議）
 
 ```bash
-python Faker.py --count 100 --seed 42 --db demo/customers.db --email-list demo/emails.txt
-python SendMail.py --db demo/customers.db --seed 1 --leaks 3 --scenario-log demo/scenarios.jsonl
+python run_demo.py --reset
+```
+
+第一波只打到部分品牌，終端機會顯示推論出平台 X，並提醒還沒被打到的品牌。接著開儀表板：
+
+```bash
+python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
+```
+
+在側邊欄把「觀看身分」切到**星河商城**，就會看到聯防通知。然後寄第二波，再按儀表板的「重新分析」：
+
+```bash
+python run_demo.py --wave 2
+```
+
+Mailpit 裡如果有其他測試留下的信，會顯示成「寄到未知地址」。想從乾淨的 Mailpit 開始，可以加 `--clear-mailpit`（**會刪除 Mailpit 裡所有信件**）。
+
+### 4. 手動逐步執行（看每一步在做什麼）
+
+所有檔案都放在 `demo/` 資料夾，這個資料夾不會被上傳：
+
+```bash
+python Faker.py --count 150 --seed 42 --db demo/customers.db --email-list demo/emails.txt
+python SendMail.py --db demo/customers.db --seed 1 --source platform-x --plan demo/plan.json --wave 1 --scenario-log demo/scenarios.jsonl
 python CatchMail.py --db demo/emails.db
 python DetectLeak.py --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
+python DetectSource.py --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
+```
+
+這時只有部分品牌被打到，DetectSource 會推論是平台 X，並**提醒還沒被打到的品牌**。接著寄第二波：
+
+```bash
+python SendMail.py --plan demo/plan.json --wave 2 --scenario-log demo/scenarios.jsonl
+python CatchMail.py --db demo/emails.db
+python DetectLeak.py --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
+python DetectSource.py --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
 python DetectSender.py --emails-db demo/emails.db --customers-db demo/customers.db --truth
-python DetectSimilar.py --emails-db demo/emails.db --truth
-python -m streamlit run Display.py --server.address 127.0.0.1 -- --db demo/emails.db
+python DetectSimilar.py --emails-db demo/emails.db --customers-db demo/customers.db --truth
+python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
+```
+
+不分波、隨機挑外洩來源的話：
+
+```bash
+python SendMail.py --db demo/customers.db --seed 1 --leaks 3 --scenario-log demo/scenarios.jsonl
 ```
 
 每支程式都可以加 `--help` 查看參數。
 
-### 4. 跑測試
+### 5. 跑測試
 
 ```bash
 python -m unittest discover -s tests -v
@@ -138,27 +184,42 @@ python -m unittest discover -s tests -v
 
 ## 目前的結果（模擬資料）
 
-| 分析 | 結果 |
+**兩波 Demo**（150 個誘餌，平台 X 外洩，波及品牌 A、B、C；Mailpit 裡另有 87 封前一次測試的信）：
+
+| 時間點 | 結果 |
 |---|---|
-| 誰洩漏的 | 200 次模擬：找出品牌 100%、強證據時間區間 100%、弱證據時間區間 89%（寬度中位數 57 天）、欄位判斷 100% |
-| 寄件來源 | 透過 Mailpit 跑 64 封、3 個攻擊者：成對 precision 100%、recall 100% |
-| 話術 | 同一批 64 封分成 4 群，和真正的模板完全吻合；同一話術的相似度 0.86–1.00，不同話術 0.12–0.35 |
+| 第一波後（68 封） | 品牌 A、C 被打到。DetectSource 推論 **平台 X（雲帆開店）**，依據是：兩個品牌只共用平台 X、只註冊會員的誘餌排除了金流和物流。**提醒品牌 B（星河商城）**：同平台的其他品牌已被打到，你還沒有。真正的外洩日 2025-09-21 落在推估區間 [2025-08-29, 2025-10-03) 內 |
+| 第二波後（再 28 封） | 品牌 B 也被打到，證實了提醒。三個品牌都由「平台 X 一次外洩」解釋 |
+| 寄件來源 | 2 組，precision 100%、recall 100%；攻擊者 B 的 LINE ID 也成為特徵 |
+| 話術 | 4 群，precision 100%、**recall 50%**（改寫版本被分開）；每群的最低相似度都 ≥ 0.87，沒有串接問題 |
+| 另外 87 封信 | 前一次測試的信，收件人不在這次的誘餌表中，正確顯示為「unknown addresses」 |
+
+**多次隨機模擬**：
+
+| 項目 | 結果 |
+|---|---|
+| 證據會不會排除真正的來源 | 180 次模擬，**0 次** |
+| 每次只有一個外洩 | 60/60 推論正確（或和真正來源並列為無法區分） |
+| 同時有 2–3 個外洩 | **常常推論錯誤**：例如品牌 A、B 各自外洩，會被解釋成「它們共用的平台外洩」，提醒也就跟著錯 |
+| 寄件來源分組 | 全部正確 |
+| 外洩時間（DetectLeak） | 強證據區間 100% 正確，弱證據區間約 74% |
+| 話術相似度 | 同一版本的複製 0.78–1.00；**改寫版本 0.15–0.30**；不同話術 ≤ 0.33 |
 
 ## 一定要知道的限制
 
-- **100% 是在受控模擬中的結果。** 話術固定、攻擊者的基礎設施沒有重疊，所以很容易分。這只能證明程式能正確處理我們設定的情況，**不能代表真實詐騙信的準確率**。
+- **準確率是在受控模擬中的結果。** 攻擊者的基礎設施沒有重疊，所以寄件來源很好分。不能代表真實詐騙信的準確率。
+- **品牌本身永遠無法被排除。** 品牌持有自己全部的資料，所以只看它自己的誘餌，無法排除「是品牌自己外洩」。只有一個品牌被打到時，結果一定是「無法區分」。
+- **「共用供應商外洩」和「各自外洩」看起來一模一樣。** 系統採用比較簡單的解釋（一家共用的供應商），但同時有多個外洩時常常是錯的。所以提醒永遠只是「建議向供應商確認」，**不是證據**，報告也會一併列出「也可能是各自外洩」。
+- **認不出改寫的話術。** 目前的方法只能認出「複製」的信。之後可以嘗試以語意為基礎的方法。
 - **只偵測 email。** 台灣最常見的「解除分期」詐騙主要透過電話進行。
-- **目前只能判斷「哪個品牌的誘餌被打到」**，分不出是品牌自己外洩，還是它的平台、金流、物流外洩。這是下一版（DESIGN.md）要補的。
 - **用語要保守**：「寄件來源關聯群組」不等於同一個人，From 可以偽造；「沒觸發」也不代表沒外洩。
-- **標準答案隔離**：`X-PPC-*` 標頭和 `scenarios.jsonl` 只能用來**計分**，分析程式絕對不能讀，否則就是作弊。
+- **標準答案隔離**：`X-PPC-*` 標頭、`scenarios.jsonl` 和 `--plan` 檔只能用來**計分**，分析程式絕對不能讀。
 
 ## 下一步
 
 照 [DESIGN.md](DESIGN.md) 的階段進行：
 
-1. M1：品牌和供應商的對應、四種誘餌。
-2. M2：供應商外洩、話術拆成資料、故事、管道三個部分、分波寄送。
-3. M3：可能來源推論、**跨品牌聯防通知**。
-4. M4：事件層。
-5. M5：Streamlit 儀表板。
-6. M6：應變報告、評估實驗。
+1. **市場規模**：見 [docs/MARKET.md](docs/MARKET.md)（TAM / SAM / SOM、定價、競品，全部附來源）。
+2. **M6**：評估實驗的圖表（改寫、門檻敏感度、偵測機率、同時多個外洩）。
+3. **使用者回饋**：找 3–5 位經營電商的人試用儀表板並填問卷（Demo 拿 6 分的條件）。
+4. **簡報和 Demo 影片**（12/24 繳交）。

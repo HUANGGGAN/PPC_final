@@ -14,30 +14,47 @@ Faker.py → data/customers.db + data/emails.txt
                             CatchMail.py → data/emails.db → Display.py
 ```
 
-The current scope is synthetic customer generation with one fictional vendor per
-canary address, a simulation of vendor leaks bought by several attackers, email
-capture, a display of the latest ten messages, leak attribution (which vendor
-leaked and roughly when), sender grouping (which messages came from the same
-attacker), and content comparison (which messages use the same script). Alerts
-in the display are future work.
+The current scope: canary customers of five fictional brands that share shop
+platform, payment and logistics suppliers; a simulation of leaks at a brand or
+a supplier, bought by several attackers and sent in waves; email capture; a
+display of the latest ten messages; leak attribution (which brand's canaries
+were hit and roughly when); source inference (a brand or which supplier
+probably leaked) with cross-brand alerts; related sending-source groups; and
+similar-script groups; an incident layer; and a Chinese dashboard
+(`Dashboard.py`). Market sizing is in `docs/MARKET.md`.
 
 ## Simulation model
 
-- **Vendors** (`vendors.py`): five fictional shops. Each customer is registered at
-  exactly one of them, so a phishing email to that address points at that vendor.
-- **Leaks** (`SendMail.py`): each run picks `--leaks` vendors. A leak happens on a
-  leak date and contains only customers registered by then. An `orders` leak
-  also contains their purchases up to that date; a `basic` leak has names and
-  emails only.
-- **Attackers** (`SendMail.py`): three profiles with their own From, Reply-To,
-  Message-ID domain, X-Mailer, link domain, Date time zone and favourite
-  templates. Each leak is bought by one or two attackers, who mail part of the
-  leaked records. Templates overlap between attackers, so the template alone
-  does not identify the sender. Templates that quote an order are used only when
-  the leaked record has one.
-- **Ground truth**: `X-PPC-Template`, `X-PPC-Attacker` and `X-PPC-Leak` headers,
-  plus one JSON line per run in `data/scenarios.jsonl`. Analysis must not read
-  these; use them only to score the analysis.
+- **Brands and suppliers** (`vendors.py`): five fictional brands, each using
+  one of two shop platforms, one of two payment providers and one of two
+  logistics companies (a fixed table, so the brands that get hit narrow down
+  the supplier). `HOLDINGS` lists which fields each party holds: the platform
+  holds everything, payment holds names, amounts and payment details, logistics
+  holds recipients, addresses and tracking numbers.
+- **Canaries** (`Faker.py`): every customer belongs to one brand and is one of
+  four kinds: `member_only` (never orders), `buyer`, `gift` (shipped to a
+  separate canary recipient) and `paid_cancelled` (paid, never shipped). Orders
+  carry the platform's order ID, the payment transaction ID and the tracking
+  number, each with its supplier's prefix, and the times each party first saw
+  them (ordered, paid, shipped).
+- **Leaks** (`SendMail.py`): each run picks `--leaks` sources among brands and
+  suppliers, or `--source ID` forces them. A supplier leak exposes every brand
+  using it. A source leaks only the fields it holds and the canaries it knew by
+  the leak date: the platform from registration, payment from payment,
+  logistics from shipping.
+- **Scams** (`SendMail.py`): eight scripts, each with the fields it needs, a
+  story (who it pretends to be) and allowed calls to action (link, call-back
+  number, LINE ID), and two or three reworded variants. Three attackers each
+  have their own From, Reply-To, Message-ID domain, X-Mailer, time zone, link
+  domain, call-back number and LINE ID, and favourite scripts. An attacker uses
+  any of its scripts whose needed fields the leak covers, whatever the source,
+  so the story does not reveal where the data came from.
+- **Waves**: a leak's brands are split into `--waves` waves. With `--plan
+  FILE`, the plan is saved and `--wave N` sends one wave at a time, so a demo
+  can show a brand being warned before its own canaries are hit.
+- **Ground truth**: `X-PPC-*` headers (template, variant, story, attacker,
+  leak, source, wave), plus one JSON line per plan in `data/scenarios.jsonl`.
+  Analysis must not read these; use them only to score the analysis.
 
 ## Install
 
@@ -71,6 +88,26 @@ accounts or check whether those addresses exist. Message links use the reserved
 
 ## Run
 
+### One command
+
+```bash
+python run_demo.py --reset    # canaries, wave 1 of a leak at platform-x, capture, source inference
+python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
+python run_demo.py --wave 2   # later: wave 2 of the same plan, then press 重新分析 in the dashboard
+```
+
+`Dashboard.py` is the Chinese dashboard for brand owners: incident overview,
+incident detail with evidence, time window, recommended actions and a
+downloadable report, related sending-source and similar-script groups,
+supplier investigation, and the raw mail (shown as plain text only). The
+sidebar's 觀看身分 switches between the operations view and one brand's view, in
+which the brand sees only its own incidents and the cross-brand alerts sent to
+it. `incidents.py` joins every analysis into incidents through Mailpit IDs: one
+incident per inferred leak source. `--clear-mailpit` makes `run_demo.py` delete
+every message in Mailpit first.
+
+### Step by step
+
 Generate customers, simulate leaks and send the attackers' mail, and capture
 the messages:
 
@@ -79,31 +116,44 @@ python Faker.py --count 100 --seed 42
 python SendMail.py --seed 42 --dry-run   # optional: print the plan only
 python SendMail.py --seed 42
 python CatchMail.py
-python DetectLeak.py --truth   # which vendor leaked, scored against the ground truth
-python DetectSender.py --truth # which messages share a sender, scored likewise
-python DetectSimilar.py --truth # which messages share content, scored likewise
+python DetectLeak.py --truth   # which brands' canaries were hit and when, scored against the ground truth
+python DetectSource.py --truth # which party probably leaked, and which brands to warn
+python DetectSender.py --truth # related sending-source groups, scored likewise
+python DetectSimilar.py --truth # similar-script groups, scored likewise
 python -m streamlit run Display.py --server.address 127.0.0.1
 ```
 
 `DetectSimilar.py` compares subjects and bodies. It first replaces details
-that change per recipient with placeholders (`<NAME>`, `<VENDOR>`, `<URL>`,
-`<TIME>`, `<DATE>`, `<ID>`) and drops the simulation's `[演練]` tag and footer.
-It then splits each text into overlapping 3-character pieces, since Chinese
-has no spaces between words, and scores each pair by the Jaccard index: shared
-pieces over all distinct pieces, from 0 to 1. Pairs at or above `--threshold`
-(default 0.6) chain into content clusters. The report lists each cluster's
-senders (the `S` groups from `DetectSender.py`), a sender-by-cluster table, and
-which content several senders share. `--like MAILPIT_ID` lists the messages most
-like one message, and `--truth` scores clusters against `X-PPC-Template`. With
-the simulated templates, copies of one script score 1.00 from the same sender
-and about 0.87 from another (only the signature differs); different scripts
-score at most about 0.35. Comparing every pair grows with the square of the
-message count: 64 messages take a fraction of a second, which is fine at this
-project's scale of hundreds of messages.
+that change per recipient with placeholders (`<NAME>`, `<VENDOR>`, `<DATE>`,
+`<TIME>`, `<ID>` for item, order, payment and tracking numbers, `<AMOUNT>`,
+`<PAYMENT>`; with the canary table, gift recipients' names and `<ADDRESS>`),
+turns the clause holding a link, call-back number or LINE ID into one `<CTA>`
+slot (attackers swap the contact method but keep the script), and drops the
+simulation's `[演練]` tag and footer. It then splits each text into overlapping
+3-character pieces, since Chinese has no spaces between words, and scores each
+pair by the Jaccard index: shared pieces over all distinct pieces, from 0 to 1.
+Pairs at or above `--threshold` (default 0.6) chain into similar-script
+groups. Chaining can join two unlike messages through a third, so each group
+reports its lowest pair and is marked `CHAINED` when that pair is below the
+threshold. The report lists each cluster's senders (the `S` groups from `DetectSender.py`), a
+sender-by-cluster table, and which content several senders share. `--like
+MAILPIT_ID` lists the messages most like one message, and `--truth` scores
+clusters against `X-PPC-Template`.
 
-`DetectSender.py` groups messages by sender from their headers and links.
+Measured on 40 simulated runs: copies of one reworded variant score 1.00 from
+the same sender and 0.78–0.88 from another (the signature differs); different
+scripts score at most 0.33. **Rewordings of one script score only 0.15–0.30,
+no higher than different scripts, so they are not recognised as one script**:
+character overlap catches copies, not paraphrases. `--truth` precision is
+therefore 100% while recall against scripts is lower. Comparing every pair
+grows with the square of the message count, which is fine at this project's
+scale of hundreds of messages.
+
+`DetectSender.py` groups messages into related sending-source groups from
+their headers and bodies: shared infrastructure, not proof of one person.
 Strong identifiers are Reply-To addresses, the Message-ID domain, link domains,
-and the From and Return-Path addresses; weak features are X-Mailer and the Date
+call-back numbers and LINE IDs in the body (canaries' own numbers excluded), and
+the From and Return-Path addresses; weak features are X-Mailer and the Date
 header's time zone. Two messages are linked when they share a strong identifier
 and their weak features do not conflict, and linked messages chain into one
 group. That keeps an attacker who uses a different From address and link domain
@@ -115,6 +165,26 @@ sender) and recall (pairs sharing a sender that were grouped together), from the
 because every simulated attacker sends from this machine; From can be forged,
 so two attackers forging one address would merge unless their weak features
 differ.
+
+`DetectSource.py` infers which party probably leaked. A hit at a brand could
+come from the brand or its platform, payment provider or logistics company. The
+canary kind rules some out (a member who never ordered is unknown to payment and
+logistics; a cancelled order never reached logistics), and so do fields in the
+mail (an item with its order date only the brand and platform hold; an amount
+with its payment method excludes logistics; a gift recipient's name excludes
+payment; the buyer's name on a gift excludes logistics). Quoting an order a
+party never handled rules it out. Sources are then chosen greedily, the one
+explaining most remaining messages first, which prefers one shared supplier
+over several brand leaks. Sources explaining exactly the same messages are
+listed as indistinguishable. The leak window is per role (the platform knew a
+canary from registration, payment from payment, logistics from shipping).
+Brands that use the inferred supplier but have no hit yet get a cross-brand
+alert. Alerts are never proof: a brand holds all of its own data, so its own
+canaries cannot rule it out, and hits at brands sharing a supplier look the same
+as separate leaks at each, which the report always says. In simulation the
+evidence never ruled out the true source (180 runs), a single leak was always
+inferred or tied, and with several simultaneous leaks the simplest explanation
+was often wrong.
 
 `DetectLeak.py` matches each captured message's recipient to the canary table
 and reports, per vendor: canaries hit, leaked fields seen in the mail (email,
@@ -157,8 +227,13 @@ long-running process.
 ### Useful options
 
 ```bash
-# Make three vendors leak instead of two.
+# Make three sources leak instead of two, or choose the source.
 python SendMail.py --leaks 3 --seed 42
+python SendMail.py --source platform-x --seed 42
+
+# Two-wave demo: wave 1 reaches some of the leak's brands, wave 2 the rest.
+python SendMail.py --source platform-x --seed 1 --plan data/plan.json --wave 1
+python SendMail.py --plan data/plan.json --wave 2
 
 # Use separate files for another demo.
 python Faker.py --count 20 --db data/demo_customers.db --email-list data/demo_emails.txt
@@ -182,7 +257,8 @@ API marks that message as read in Mailpit.
 
 | File | Table or contents |
 | --- | --- |
-| `data/customers.db` | `customers`: ID, name, registration date (`YYYY-MM-DD`), email, purchases as a JSON list of `{ "ID": ..., "bought_time": ... }`, and vendor ID from `vendors.py` |
+| `data/customers.db` | `customers`: ID, name, registration date (`YYYY-MM-DD`), email, phone, brand (`vendor`, from `vendors.py`), canary `kind`, and `purchases` as a JSON list of orders: item `ID`, `bought_time`, `order_id`, `amount`, `payment_method`, `installments`, `paid_at`, `payment_txn`, `status`, `shipped_at`, `tracking_no`, `recipient_name`, `recipient_phone`, `address` |
+| `--plan` file | The saved plan: ground-truth scenario, every planned message, and the waves already sent |
 | `data/emails.txt` | One generated customer email address per line |
 | `data/scenarios.jsonl` | Ground truth, one JSON object per send run: leaks (vendor, leak date, fields, leaked customer IDs) and campaigns (attacker, leak, targeted customer IDs) |
 | `data/emails.db` | `captured_emails`: unique Mailpit ID, Message-ID, sender, recipients, subject, text/HTML bodies, received/fetched times, original API JSON, full headers except `X-PPC-*` (`headers_json`), and the `X-PPC-*` ground truth on its own (`truth_json`) |

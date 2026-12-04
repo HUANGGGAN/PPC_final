@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Group captured phishing by sender: which messages came from the same attacker.
+"""Group captured phishing into related sending sources.
+
+A group means the messages share sending infrastructure. It does not prove
+one person sent them: attackers can share or rent infrastructure, and From can
+be forged.
 
 Only headers and text that a defender would have are used; the X-PPC-*
 ground truth is never read, except by --truth to score the result afterwards.
@@ -7,8 +11,10 @@ ground truth is never read, except by --truth to score the result afterwards.
 Features of each message:
 
 - Strong identifiers, tied to the attacker's infrastructure: Reply-To
-  addresses, the Message-ID domain, link domains in the body, and the From and
-  Return-Path addresses. From can be forged, so two attackers forging the same
+  addresses, the Message-ID domain, link domains in the body, call-back phone
+  numbers and LINE IDs in the body, and the From and Return-Path addresses.
+  Phone numbers that belong to canaries (quoted back to the victim) are not
+  attacker infrastructure and are left out when the canary table is given. From can be forged, so two attackers forging the same
   address would be merged; the weak features below guard against that.
 - Weak features, common to many senders: X-Mailer and the time zone in the
   Date header.
@@ -16,8 +22,8 @@ Features of each message:
 Two messages are linked when they share at least one strong identifier and
 their weak features do not conflict (a conflict is both messages having an
 X-Mailer, or a time zone, and the values differing). Linked messages form a
-sender group, and links chain: if A links to B and B to C, all three are one
-group. An attacker who impersonates each vendor with its own From address and
+related-source group, and links chain on purpose: if A links to B and B to
+C, all three are one group. An attacker who impersonates each vendor with its own From address and
 link domain is still grouped through the Reply-To or Message-ID domain it
 reuses.
 
@@ -37,9 +43,12 @@ from DetectLeak import find_canary_hits
 from db import DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers
 
 
-STRONG_FEATURES = ("reply_to", "message_id_domain", "link_domains", "from_address", "return_path")
+STRONG_FEATURES = ("reply_to", "message_id_domain", "link_domains", "callback_numbers", "line_ids",
+                   "from_address", "return_path")
 WEAK_FEATURES = ("x_mailer", "utc_offset")
 LINK_PATTERN = re.compile(r"https?://([A-Za-z0-9.-]+)", re.IGNORECASE)
+PHONE_PATTERN = re.compile(r"(?<!\d)0\d{1,3}-\d{3,4}-\d{3,4}(?!\d)")
+LINE_PATTERN = re.compile(r"(?<![\w.])@[A-Za-z0-9._-]{3,}")
 
 
 def _header(headers, name):
@@ -67,11 +76,22 @@ def _utc_offset(date_header):
     return f"{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
 
 
-def sender_features(message):
+def canary_phones(customers):
+    """Phone numbers of canaries and their gift recipients, which are not attacker numbers."""
+    phones = set()
+    for customer in customers:
+        phones.add(customer.get("phone") or "")
+        for order in customer.get("purchases") or []:
+            phones.add(order.get("recipient_phone") or "")
+    phones.discard("")
+    return frozenset(phones)
+
+
+def sender_features(message, exclude_phones=frozenset()):
     """Extract the sender features of one captured message.
 
     Strong features are sets of strings (empty when absent); weak features are
-    a string or None.
+    a string or None. exclude_phones: canary numbers, see canary_phones().
     """
     headers = message.get("headers") or {}
     message_id = _header(headers, "Message-Id") or message.get("message_id") or ""
@@ -82,6 +102,8 @@ def sender_features(message):
         "reply_to": _addresses(_header(headers, "Reply-To")),
         "message_id_domain": {domain} if domain else set(),
         "link_domains": {match.lower().rstrip(".") for match in LINK_PATTERN.findall(body)},
+        "callback_numbers": set(PHONE_PATTERN.findall(body)) - exclude_phones,
+        "line_ids": {match.lower() for match in LINE_PATTERN.findall(body)},
         "from_address": {sender} if sender else set(),
         "return_path": _addresses(_header(headers, "Return-Path")),
         "x_mailer": _header(headers, "X-Mailer") or None,
@@ -102,9 +124,9 @@ def link_evidence(first, second):
     return shared, conflicts
 
 
-def group_senders(messages):
-    """Return a list of groups, each a list of message indexes, largest first."""
-    features = [sender_features(message) for message in messages]
+def group_senders(messages, exclude_phones=frozenset()):
+    """Return a list of related-source groups, each a list of message indexes, largest first."""
+    features = [sender_features(message, exclude_phones) for message in messages]
     parent = list(range(len(messages)))
 
     def root(index):
@@ -126,8 +148,9 @@ def group_senders(messages):
 
 
 def describe_groups(messages, groups, customers=()):
-    """Summarise each group's shared profile and, given customers, the vendors it hit."""
-    features = [sender_features(message) for message in messages]
+    """Summarise each group's shared profile and, given customers, the brands it hit."""
+    exclude = canary_phones(customers)
+    features = [sender_features(message, exclude) for message in messages]
     vendor_of = {}
     if customers:
         for message, customer in find_canary_hits(messages, customers)[0]:
@@ -196,7 +219,8 @@ def _top(values, limit=3):
 
 
 def print_report(reports):
-    print(f"{sum(r['messages'] for r in reports)} messages from {len(reports)} sender group(s)")
+    print(f"{sum(r['messages'] for r in reports)} messages from {len(reports)} related sending-source group(s) "
+          "(shared infrastructure, not proof of one person)")
     for report in reports:
         print(f"\n[{report['sender']}] {report['messages']} messages"
               + (f", canaries of: {', '.join(report['vendors'])}" if report["vendors"] else ""))
@@ -230,7 +254,7 @@ def main(argv=None):
     try:
         messages = all_messages(args.emails_db)
         customers = load_customers(args.customers_db) if args.customers_db.is_file() else []
-        groups = group_senders(messages)
+        groups = group_senders(messages, canary_phones(customers))
         reports = describe_groups(messages, groups, customers)
         print_report(reports)
         if args.truth:

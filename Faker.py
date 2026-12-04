@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Generate synthetic customers, store them in SQLite, and export their emails."""
+"""Generate canary customers of fictional brands, store them in SQLite, and export their emails.
+
+Each customer belongs to one brand and is one of four canary kinds; see
+vendors.py and DESIGN.md section 2.
+"""
 
 import argparse
 from contextlib import closing
@@ -18,7 +22,7 @@ from db import (
     connect_database,
     init_customer_db,
 )
-from vendors import VENDOR_IDS
+from vendors import SUPPLIERS, VENDOR_IDS, VENDORS
 
 
 EMAIL_DOMAINS = ("gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com")
@@ -31,28 +35,81 @@ def positive_int(value):
     return number
 
 
+PAYMENT_METHODS = ("信用卡", "信用卡", "ATM 轉帳", "超商代碼")
+KIND_WEIGHTS = {"member_only": 25, "buyer": 40, "gift": 15, "paid_cancelled": 20}
+SHIPPING_ROOM = timedelta(days=4)  # orders leave time to pay and ship before now
+
+
+def fake_phone(rng):
+    """A fictional phone number; the 0900 prefix marks it as test data."""
+    return f"0900-{rng.randint(0, 999):03d}-{rng.randint(0, 999):03d}"
+
+
+def make_order(fake, rng, brand, ordered_at, kind, buyer_name, buyer_phone):
+    """One order as the brand's platform records it, with every party's ID and time.
+
+    The platform issues order_id, the payment provider payment_txn and the
+    logistics company tracking_no, each with its own prefix (vendors.SUPPLIERS).
+    A paid_cancelled order has no shipping data. A gift goes to a separate
+    canary recipient, the only person the logistics company knows.
+    """
+    suppliers = {role: SUPPLIERS[s] for role, s in VENDORS[brand]["suppliers"].items()}
+    method = rng.choice(PAYMENT_METHODS)
+    paid_at = ordered_at + timedelta(minutes=rng.randint(1, 120))
+    cancelled = kind == "paid_cancelled"
+    shipped_at = None if cancelled else paid_at + timedelta(hours=rng.randint(20, 72))
+    gift = kind == "gift"
+    return {
+        "ID": f"SKU-{rng.randint(1000, 1099)}",
+        "bought_time": ordered_at.isoformat(timespec="seconds"),
+        "order_id": f"{suppliers['platform']['id_prefix']}{ordered_at:%y%m%d}{rng.randint(0, 99999):05d}",
+        "amount": rng.randrange(390, 6000, 10),
+        "payment_method": method,
+        "installments": rng.choice((1, 3, 6)) if method == "信用卡" else 1,
+        "paid_at": paid_at.isoformat(timespec="seconds"),
+        "payment_txn": f"{suppliers['payment']['id_prefix']}{rng.randint(0, 10**12 - 1):012d}",
+        "status": "cancelled" if cancelled else "shipped",
+        "shipped_at": shipped_at.isoformat(timespec="seconds") if shipped_at else None,
+        "tracking_no": None if cancelled else
+            f"{suppliers['logistics']['id_prefix']}{rng.randint(0, 10**10 - 1):010d}",
+        "recipient_name": fake.name() if gift else buyer_name,
+        "recipient_phone": fake_phone(rng) if gift else buyer_phone,
+        "address": " ".join(fake.address().split()),
+    }
+
+
 def make_customer(fake, rng, now):
-    """Keep purchases between registration and the generation time (all UTC)."""
+    """A canary customer of one brand, of one canary kind (vendors.CANARY_KINDS).
+
+    Times are UTC. Every order is placed after registration and leaves room to
+    be paid and shipped before now. A customer registered too recently to have
+    room for an order becomes member_only.
+    """
+    brand = rng.choice(VENDOR_IDS)  # each canary address is given to one brand only
     registration_date = fake.date_between(
         start_date=now.date() - timedelta(days=3 * 365), end_date=now.date()
     )
     registered_at = datetime.combine(registration_date, time.min, tzinfo=timezone.utc)
-    available_seconds = int((now - registered_at).total_seconds())
+    kind = rng.choices(list(KIND_WEIGHTS), weights=list(KIND_WEIGHTS.values()))[0]
+    latest_order = now - SHIPPING_ROOM
+    if latest_order <= registered_at:
+        kind = "member_only"
+    name, phone = fake.name(), fake_phone(rng)
     purchases = []
-    for _ in range(rng.randint(1, 5)):
-        bought_at = registered_at + timedelta(seconds=rng.randint(0, available_seconds))
-        purchases.append({
-            "ID": f"SKU-{rng.randint(1000, 1099)}",
-            "bought_time": bought_at.isoformat(timespec="seconds"),
-        })
-    purchases.sort(key=lambda purchase: purchase["bought_time"])
+    if kind != "member_only":
+        available_seconds = int((latest_order - registered_at).total_seconds())
+        for _ in range(rng.randint(1, 3)):
+            ordered_at = registered_at + timedelta(seconds=rng.randint(0, available_seconds))
+            purchases.append(make_order(fake, rng, brand, ordered_at, kind, name, phone))
+        purchases.sort(key=lambda purchase: purchase["bought_time"])
     return {
-        "name": fake.name(),
+        "name": name,
         "registration_date": registration_date.isoformat(),
         "email": f"ppc.{fake.uuid4().replace('-', '')}@{rng.choice(EMAIL_DOMAINS)}",
+        "phone": phone,
         "purchases": purchases,
-        # Each canary address is given to exactly one vendor.
-        "vendor": rng.choice(VENDOR_IDS),
+        "vendor": brand,
+        "kind": kind,
     }
 
 
@@ -79,10 +136,11 @@ def generate_customers(count=100, db_path=DEFAULT_CUSTOMERS_DB,
                 if customer["email"] in existing:
                     continue
                 cursor = connection.execute(
-                    "INSERT INTO customers (name, registration_date, email, purchases, vendor) "
-                    "VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO customers (name, registration_date, email, purchases, vendor, kind, phone) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (customer["name"], customer["registration_date"], customer["email"],
-                     json.dumps(customer["purchases"], ensure_ascii=False), customer["vendor"]),
+                     json.dumps(customer["purchases"], ensure_ascii=False), customer["vendor"],
+                     customer["kind"], customer["phone"]),
                 )
                 customer["id"] = cursor.lastrowid
                 generated.append(customer)

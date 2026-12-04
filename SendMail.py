@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Simulate vendor data leaks and phishing from several attackers to local Mailpit.
+"""Simulate leaks at brands or their suppliers, and the attackers' phishing, to local Mailpit.
 
-Scenario for each run:
+Scenario for each run (DESIGN.md sections 3 and 4):
 
-1. Some vendors leak their customer table on a leak date. A leak contains only
-   customers registered by that date and, for order leaks, only purchases made
-   by then. A "basic" leak has names and emails but no orders.
-2. Each leak is obtained by one or two attackers. Each attacker has its own
-   sender identity, headers, link domain, time zone and favourite templates,
-   and mails part of the leaked records. Templates overlap between attackers,
-   so a template alone does not identify the sender.
+1. Leak sources are brands or suppliers (shop platform, payment, logistics).
+   A supplier leak exposes the canaries of every brand that uses it. Each
+   party only leaks what it holds (vendors.HOLDINGS) and what it knew by the
+   leak date: the platform knows a customer from registration, the payment
+   provider from payment, the logistics company from shipping.
+2. Each leak is bought by one or two attackers. A scam script has three
+   independent parts: the fields it needs, the story (who it pretends to be)
+   and the call to action (link, call-back number or LINE ID). An attacker
+   uses any of its scripts whose needed fields the leak covers, whatever the
+   leak's source, so the story does not reveal where the data came from.
+   Each script has two or three reworded variants.
+3. Messages are split into waves by brand: wave 1 reaches some of a leak's
+   brands, later waves the rest. With --plan, the plan is saved and each wave
+   sent separately, so a demo can alert a brand before its own canaries are hit.
 
-The ground truth is written to X-PPC-* headers and appended to
-data/scenarios.jsonl. Analysis code must not read either; they exist only to
-score the analysis afterwards.
+The ground truth is in X-PPC-* headers and data/scenarios.jsonl. Analysis code
+must not read either; they exist only to score the analysis afterwards.
 """
 
 import argparse
@@ -29,73 +35,149 @@ import sqlite3
 import sys
 
 from db import DATA_DIR, DEFAULT_CUSTOMERS_DB, load_customers
-from vendors import VENDORS
+from vendors import (CANARY_KINDS, HOLDINGS, SOURCE_IDS, VENDORS, known_since,
+                     order_seen, source_info)
 
 
 SMTP_HOST = "127.0.0.1"
 DEFAULT_SCENARIO_LOG = DATA_DIR / "scenarios.jsonl"
 FOOTER = (
-    "【PPC 本機釣魚郵件演練】此信僅供 Mailpit 測試，"
-    "所有連結均使用測試網域，請勿提供任何真實個人或付款資料。\n"
+    "【PPC 本機釣魚郵件演練】此信僅供 Mailpit 測試，所有連結、電話與 LINE 帳號均為虛構，"
+    "請勿提供任何真實個人或付款資料。\n"
 )
 
-# needs_order: the template quotes a purchase, so it needs a leak with orders.
-TEMPLATES = {
+# Order-level script needs and the order key that must be present for each.
+ORDER_NEEDS = {
+    "items": "ID", "amount": "amount", "payment_method": "payment_method",
+    "order_date": "bought_time", "address": "address", "recipient_name": "recipient_name",
+}
+
+# Each script: story (who it pretends to be), needs (fields the leaked record
+# must have), ctas (allowed calls to action), path (link path) and variants
+# (reworded subject and body). {cta} is a clause such as 「請立即撥打客服專線 …」.
+SCRIPTS = {
     "installment-cancellation": {
-        "subject": "[演練] 訂單付款設定異常，請確認分期設定",
-        "needs_order": True,
-        "body": (
-            "{name} 您好：\n\n"
-            "您於 {bought_time} 在{vendor_name}購買的商品 {product_id}，被系統誤設為分期付款。"
-            "請立即前往 https://{link_domain}/cancel 確認並取消設定，避免重複扣款。"
+        "story": "brand_cs", "needs": {"name", "items", "payment_method", "order_date"},
+        "ctas": ("callback", "line"), "path": "cancel",
+        "variants": (
+            ("[演練] 訂單付款設定異常，請確認分期設定",
+             "{name} 您好：\n\n您於 {order_date} 在{brand}購買的商品 {sku}，因系統錯誤被設定為分期付款"
+             "（{payment_method}），將於下月起重複扣款。{cta}，以取消分期設定。"),
+            ("[演練] 【{brand}】重複扣款通知",
+             "親愛的 {name}：\n\n我們發現您在 {order_date} 的訂單（商品 {sku}，付款方式 {payment_method}）"
+             "被誤設為每月分期，可能造成多次扣款。{cta}，由專人協助您解除設定。"),
+            ("[演練] 分期付款誤設，請盡快處理",
+             "{name} 你好，\n\n{brand}系統升級時，誤將你 {order_date} 購買的 {sku} 設為分期扣款"
+             "（{payment_method}）。為避免下期繼續扣款，{cta}，客服會協助取消。"),
         ),
     },
-    "delivery-fee": {
-        "subject": "[演練] 包裹暫停配送，請補繳運費",
-        "needs_order": True,
-        "body": (
-            "{name} 您好：\n\n"
-            "您於 {bought_time} 在{vendor_name}訂購的商品 {product_id} 已到配送站，"
-            "因運費不足暫時無法送達。請前往 https://{link_domain}/fee "
-            "補繳運費，以免包裹退回。"
+    "duplicate-order": {
+        "story": "brand_cs", "needs": {"name", "items", "amount", "order_date"},
+        "ctas": ("callback", "link"), "path": "order-cancel",
+        "variants": (
+            ("[演練] 訂單重複成立通知",
+             "{name} 您好：\n\n您於 {order_date} 在{brand}訂購的 {sku}（金額 {amount}），系統偵測到重複下單，"
+             "第二筆款項即將扣款。{cta}，以取消重複的訂單。"),
+            ("[演練] 【{brand}】您的訂單被重複建立",
+             "親愛的 {name}：\n\n您 {order_date} 的訂單 {sku}，總金額 {amount}，因網路異常被建立了兩次。"
+             "如非本人操作，{cta}，我們將為您取消多出的一筆。"),
+        ),
+    },
+    "recurring-charge": {
+        "story": "payment", "needs": {"name", "amount", "payment_method"},
+        "ctas": ("callback",), "path": "billing",
+        "variants": (
+            ("[演練] 定期扣款設定確認",
+             "{name} 您好：\n\n金流服務中心通知：您以{payment_method}支付的 {amount} 已被設定為每月定期扣款。"
+             "若您未申請此服務，{cta}，以停止後續扣款。"),
+            ("[演練] 扣款異常，請確認您的付款設定",
+             "{name} 先生／小姐您好，\n\n系統顯示您的{payment_method}交易（{amount}）出現重複授權，"
+             "下個月將再次扣款。{cta}，由金流專員協助您取消授權。"),
         ),
     },
     "refund-verification": {
-        "subject": "[演練] 訂單退款通知，請驗證帳戶",
-        "needs_order": True,
-        "body": (
-            "{name} 您好：\n\n"
-            "您於 {bought_time} 在{vendor_name}購買的商品 {product_id} 符合退款資格。"
-            "請在 24 小時內至 https://{link_domain}/verify 完成帳戶驗證，"
-            "以領取本次退款。"
+        "story": "payment", "needs": {"name", "amount"},
+        "ctas": ("line", "link"), "path": "refund",
+        "variants": (
+            ("[演練] 訂單退款通知，請驗證帳戶",
+             "{name} 您好：\n\n您的一筆 {amount} 款項符合退款資格，但退款帳戶驗證失敗。"
+             "{cta}，在 24 小時內完成帳戶驗證，以領取退款。"),
+            ("[演練] 退款失敗，請重新提供帳戶資料",
+             "親愛的 {name}：\n\n我們嘗試退還 {amount} 給您時發生錯誤，款項目前暫停處理。"
+             "{cta}，重新驗證收款帳戶後即可完成退款。"),
+            ("[演練] 【退款處理中】需要您的確認",
+             "{name} 您好，退款作業通知：\n\n應退金額 {amount} 尚待您確認收款帳戶。"
+             "{cta}，逾期未完成將取消本次退款。"),
+        ),
+    },
+    "address-error": {
+        "story": "logistics", "needs": {"recipient_name", "address"},
+        "ctas": ("link",), "path": "address",
+        "variants": (
+            ("[演練] 配送地址有誤，包裹暫停配送",
+             "{recipient_name} 您好：\n\n您的包裹因地址「{address}」資料不完整而暫停配送。"
+             "{cta}，更新收件資訊並支付 NT$30 地址更正費。"),
+            ("[演練] 包裹無法投遞通知",
+             "{recipient_name} 收件人您好，\n\n寄往 {address} 的包裹因門牌資訊錯誤無法投遞，"
+             "將於 48 小時內退回寄件人。{cta}，重新確認地址。"),
+        ),
+    },
+    "parcel-unclaimed": {
+        "story": "logistics", "needs": {"recipient_name"},
+        "ctas": ("link",), "path": "redeliver",
+        "variants": (
+            ("[演練] 包裹尚未取件，即將退回",
+             "{recipient_name} 您好：\n\n您有一件包裹已到店超過 7 天尚未取件，明日將退回寄件人。"
+             "{cta}，預約重新配送。"),
+            ("[演練] 最後通知：您的包裹待領取",
+             "{recipient_name} 您好，\n\n這是最後一次取件提醒。您的包裹即將逾期退回，"
+             "{cta}，支付保管費後即可延長取件時間。"),
         ),
     },
     "account-security": {
-        "subject": "[演練] 帳號異常登入通知，請重新驗證",
-        "needs_order": False,
-        "body": (
-            "{name} 您好：\n\n"
-            "系統偵測到您的{vendor_name}會員帳號於異地登入。"
-            "請於 12 小時內至 https://{link_domain}/login 重新驗證身分，"
-            "以免帳號遭到停用。"
+        "story": "brand_cs", "needs": {"name"},
+        "ctas": ("link", "line"), "path": "login",
+        "variants": (
+            ("[演練] 帳號異常登入通知，請重新驗證",
+             "{name} 您好：\n\n系統偵測到您的{brand}會員帳號於異地登入。"
+             "{cta}，在 12 小時內重新驗證身分，以免帳號遭到停用。"),
+            ("[演練] 【{brand}】會員帳號安全警示",
+             "親愛的 {name}：\n\n您的帳號剛剛在一台新裝置上登入，若不是您本人，"
+             "{cta}，立即重設密碼並驗證身分。"),
+        ),
+    },
+    "compensation": {
+        "story": "compensation", "needs": {"any_name"},
+        "ctas": ("line", "link"), "path": "claim",
+        "variants": (
+            ("[演練] 個資外洩事件補償申請",
+             "{any_name} 您好：\n\n{brand}日前發生資安事件，您的資料可能受到影響。"
+             "我們將提供每人 NT$500 購物金作為補償，{cta}，完成身分驗證後即可領取。"),
+            ("[演練] 【重要】資料外洩補償領取通知",
+             "{any_name} 您好，\n\n因合作廠商系統遭入侵，{brand}向受影響會員致歉並發放補償金。"
+             "{cta}，填寫領取資料，名額有限。"),
         ),
     },
 }
 
-# {vendor_name} and {vendor_slug} are filled from the leaked vendor. All
-# domains are fictional and use the reserved .test TLD.
+# {vendor_name} and {vendor_slug} are filled from the canary's brand. All
+# domains, numbers and LINE IDs are fictional; 02-0000-xxxx is not a valid
+# Taiwanese number. Scripts overlap between attackers, so a script alone does
+# not identify the sender.
 ATTACKERS = {
     "attacker-a": {
-        # Impersonates the leaked vendor with a look-alike domain.
+        # Impersonates each brand with a look-alike domain.
         "from_name": "{vendor_name} 客服中心",
         "from_addr": "service@{vendor_slug}-help.test",
         "reply_to": "refund-desk@quickmail-a.test",
         "msgid_domain": "mx1.quickmail-a.test",
         "mailer": "PHPMailer 6.8.0 (https://github.com/PHPMailer/PHPMailer)",
         "link_domain": "{vendor_slug}-secure-pay.test",
+        "callback": "02-0000-0101",
+        "line_id": "@shop-care-01",
         "utc_offset_hours": 8,
         "signature": "{vendor_name} 客服中心 敬上",
-        "templates": ("installment-cancellation", "refund-verification"),
+        "scripts": ("installment-cancellation", "duplicate-order", "refund-verification", "compensation"),
     },
     "attacker-b": {
         # Poses as a delivery company.
@@ -105,21 +187,25 @@ ATTACKERS = {
         "msgid_domain": "parcel-tracking.test",
         "mailer": "Microsoft Outlook 16.0",
         "link_domain": "parcel-fee.test",
+        "callback": None,
+        "line_id": "@parcel-help-88",
         "utc_offset_hours": 0,
         "signature": "物流服務中心",
-        "templates": ("delivery-fee", "account-security"),
+        "scripts": ("parcel-unclaimed", "address-error", "account-security", "compensation"),
     },
     "attacker-c": {
-        # Generic "member services" sender.
+        # Generic "member services" and payment sender.
         "from_name": "會員服務中心",
         "from_addr": "member@account-center.test",
         "reply_to": "help@account-center.test",
         "msgid_domain": "smtp.account-center.test",
         "mailer": None,
         "link_domain": "member-verify.test",
+        "callback": "02-0000-0277",
+        "line_id": None,
         "utc_offset_hours": 7,
         "signature": "會員服務中心 敬啟",
-        "templates": ("refund-verification", "account-security", "installment-cancellation"),
+        "scripts": ("recurring-charge", "refund-verification", "account-security", "installment-cancellation"),
     },
 }
 
@@ -138,75 +224,157 @@ def smtp_port(value):
     return number
 
 
-def _usable_templates(attacker_id, record):
-    """Templates this attacker can fill for this leaked record."""
-    return [
-        template_id for template_id in ATTACKERS[attacker_id]["templates"]
-        if record["purchases"] or not TEMPLATES[template_id]["needs_order"]
-    ]
+def _day(timestamp):
+    return date.fromisoformat(timestamp[:10])
 
 
-def leaked_record(customer, leak_date, fields):
-    """Copy what the attacker actually gets: no orders after the leak date."""
-    purchases = []
-    if fields == "orders":
-        purchases = [
-            purchase for purchase in customer.get("purchases") or []
-            if datetime.fromisoformat(purchase["bought_time"]).date() <= leak_date
-        ]
+# --- What each party knew, and when ---------------------------------------
+
+def leaked_record(customer, role, leak_date, scope="orders"):
+    """What an attacker gets from this party's copy of a customer on the leak date.
+
+    Only fields the party holds (vendors.HOLDINGS), and only orders it knew
+    about by then. A "members" leak from a brand or platform has no orders.
+    """
+    fields = HOLDINGS[role]
+    orders = []
+    if scope == "orders":
+        for order in customer.get("purchases") or []:
+            seen = order_seen(order, role)
+            if seen is None or seen > leak_date:
+                continue
+            copy = {}
+            if "items" in fields:
+                copy.update(ID=order["ID"], bought_time=order["bought_time"])
+            for key in ("amount", "payment_method", "installments", "order_id", "payment_txn"):
+                if key in fields:
+                    copy[key] = order.get(key)
+            if role == "payment":
+                copy["paid_at"] = order.get("paid_at")
+            for key in ("recipient_name", "recipient_phone", "address", "tracking_no"):
+                if key in fields:
+                    copy[key] = order.get(key)
+            if copy.get("tracking_no") and order.get("shipped_at") and _day(order["shipped_at"]) > leak_date:
+                copy["tracking_no"] = None  # not shipped yet when the data was copied
+            orders.append(copy)
     return {
         "id": customer["id"],
-        "name": customer["name"],
         "email": customer["email"],
         "vendor": customer["vendor"],
-        "purchases": purchases,
+        "name": customer["name"] if "name" in fields else None,
+        "phone": customer.get("phone") if "phone" in fields else None,
+        "purchases": orders,
     }
 
 
-def simulate_leaks(customers, rng, leak_count=2, run_id="run"):
-    """Pick leaking vendors and plan each attacker's messages.
+# --- Which scripts fit a leaked record ------------------------------------
 
-    Returns (scenario, planned) where planned is a list of
-    (record, attacker_id, leak_id, template_id) in random send order.
+def order_for(record, needs):
+    """The latest order with every order-level field the needs ask for.
+
+    Returns {} when the needs ask for no order field, None when no order fits.
     """
-    if leak_count < 1:
-        raise ValueError("leak_count must be a positive integer")
-    by_vendor = {}
-    for customer in customers:
-        if customer.get("vendor") in VENDORS:
-            by_vendor.setdefault(customer["vendor"], []).append(customer)
-    if not by_vendor:
-        raise ValueError("no customers have a vendor; regenerate them with Faker.py")
+    keys = [ORDER_NEEDS[need] for need in needs if need in ORDER_NEEDS]
+    if not keys:
+        return {}
+    for order in reversed(record.get("purchases") or []):
+        if all(order.get(key) for key in keys):
+            return order
+    return None
+
+
+def _any_name(record):
+    if record.get("name"):
+        return record["name"]
+    for order in reversed(record.get("purchases") or []):
+        if order.get("recipient_name"):
+            return order["recipient_name"]
+    return None
+
+
+def script_fits(record, script_id):
+    needs = SCRIPTS[script_id]["needs"]
+    if "name" in needs and not record.get("name"):
+        return False
+    if "any_name" in needs and not _any_name(record):
+        return False
+    return order_for(record, needs) is not None
+
+
+def _ctas(attacker_id, script_id):
+    """Calls to action this attacker has the infrastructure for, for this script."""
+    attacker = ATTACKERS[attacker_id]
+    available = {"link": True, "callback": bool(attacker["callback"]), "line": bool(attacker["line_id"])}
+    return [cta for cta in SCRIPTS[script_id]["ctas"] if available[cta]]
+
+
+def usable_scripts(attacker_id, record):
+    return [
+        script_id for script_id in ATTACKERS[attacker_id]["scripts"]
+        if _ctas(attacker_id, script_id) and script_fits(record, script_id)
+    ]
+
+
+# --- Leak and campaign planning -------------------------------------------
+
+def simulate_leaks(customers, rng, leak_count=2, run_id="run", sources=None, waves=2):
+    """Pick leak sources and plan every attacker's messages.
+
+    sources forces the leaking brands or suppliers; otherwise leak_count of
+    them are picked at random. Returns (scenario, planned): planned is a list
+    of dicts with record, attacker, leak_id, source, script, variant, cta and
+    wave, in random send order.
+    """
+    if leak_count < 1 or waves < 1:
+        raise ValueError("leak_count and waves must be positive integers")
+    canaries = [c for c in customers if c.get("vendor") in VENDORS and c.get("kind") in CANARY_KINDS]
+    if not canaries:
+        raise ValueError("no customers have a brand and canary kind; regenerate them with Faker.py")
+    if sources:
+        for source in sources:
+            source_info(source)  # raises on an unknown ID
+        chosen = list(dict.fromkeys(sources))
+    else:
+        chosen = rng.sample(SOURCE_IDS, min(leak_count, len(SOURCE_IDS)))
 
     leaks, campaigns, planned = [], [], []
-    for number, vendor in enumerate(
-        rng.sample(sorted(by_vendor), min(leak_count, len(by_vendor))), start=1
-    ):
-        members = by_vendor[vendor]
-        dates = sorted(date.fromisoformat(c["registration_date"]) for c in members)
-        # Leak between the median and the latest registration, so at least half
-        # of the vendor's customers leak and later sign-ups usually do not.
+    for number, source in enumerate(chosen, start=1):
+        role, source_name, brands = source_info(source)
+        exposed = [(c, known_since(c, role)) for c in canaries if c["vendor"] in brands]
+        exposed = [(c, since) for c, since in exposed if since]
+        if not exposed:
+            continue
+        dates = sorted(since for _, since in exposed)
+        # Leak between the median and the latest date this party learned of a
+        # canary, so at least half of them leak and later ones usually do not.
         earliest, latest = dates[len(dates) // 2], dates[-1]
         leak_date = earliest + timedelta(days=rng.randint(0, (latest - earliest).days))
-        fields = rng.choice(("basic", "orders"))
-        records = [
-            leaked_record(c, leak_date, fields)
-            for c in members if date.fromisoformat(c["registration_date"]) <= leak_date
-        ]
+        scope = rng.choice(("members", "orders")) if role in ("brand", "platform") else "orders"
+        records = [leaked_record(c, role, leak_date, scope) for c, since in exposed if since <= leak_date]
         leak_id = f"{run_id}-leak-{number}"
+        hit_brands = sorted({record["vendor"] for record in records}, key=list(VENDORS).index)
+        order = hit_brands[:]
+        rng.shuffle(order)
+        wave_of = {brand: 1 + position * waves // len(order) for position, brand in enumerate(order)}
         leaks.append({
             "leak_id": leak_id,
-            "vendor": vendor,
+            "source": source,
+            "role": role,
+            "source_name": source_name,
+            "brands": hit_brands,
             "leak_date": leak_date.isoformat(),
-            "fields": fields,
-            "vendor_customers": len(members),
+            "scope": scope,
+            "fields": sorted(HOLDINGS[role] if scope == "orders" else {"name", "email", "phone"} & HOLDINGS[role]),
+            "has_items": scope == "orders" and "items" in HOLDINGS[role],
+            "brand_canaries": {b: sum(1 for c in canaries if c["vendor"] == b) for b in hit_brands},
             "customer_ids": [record["id"] for record in records],
+            "brand_waves": wave_of,
         })
 
-        # Attackers only buy a leak whose fields fit at least one of their templates.
-        buyers = [a for a in ATTACKERS if any(_usable_templates(a, r) for r in records)]
+        # Attackers only buy a leak that fits at least one of their scripts.
+        buyers = [a for a in ATTACKERS if any(usable_scripts(a, r) for r in records)]
         for attacker_id in rng.sample(buyers, min(len(buyers), rng.randint(1, 2))):
-            usable = [r for r in records if _usable_templates(attacker_id, r)]
+            usable = [r for r in records if usable_scripts(attacker_id, r)]
             targets = rng.sample(usable, max(1, round(len(usable) * rng.uniform(0.5, 1.0))))
             targets.sort(key=lambda record: record["id"])
             campaigns.append({
@@ -215,32 +383,63 @@ def simulate_leaks(customers, rng, leak_count=2, run_id="run"):
                 "customer_ids": [record["id"] for record in targets],
             })
             for record in targets:
-                template_id = rng.choice(_usable_templates(attacker_id, record))
-                planned.append((record, attacker_id, leak_id, template_id))
+                script_id = rng.choice(usable_scripts(attacker_id, record))
+                planned.append({
+                    "record": record,
+                    "attacker": attacker_id,
+                    "leak_id": leak_id,
+                    "source": source,
+                    "script": script_id,
+                    "variant": rng.randrange(len(SCRIPTS[script_id]["variants"])),
+                    "cta": rng.choice(_ctas(attacker_id, script_id)),
+                    "wave": wave_of[record["vendor"]],
+                })
 
+    if not leaks:
+        raise ValueError("none of the chosen sources held any canary data")
     rng.shuffle(planned)  # receipt order must not reveal the campaign
-    scenario = {"run_id": run_id, "leaks": leaks, "campaigns": campaigns}
+    scenario = {"run_id": run_id, "waves": waves, "leaks": leaks, "campaigns": campaigns}
     return scenario, planned
 
 
-def build_message(record, template_id, attacker_id, leak_id="", sent_at=None):
-    template = TEMPLATES[template_id]
+# --- Building messages ----------------------------------------------------
+
+def cta_text(attacker_id, cta, script_id, fill):
     attacker = ATTACKERS[attacker_id]
-    vendor = VENDORS.get(record.get("vendor"), {"name": "本商城"})
-    fill = {
-        "vendor_name": vendor["name"],
-        "vendor_slug": record.get("vendor") or "shop",
-    }
-    purchases = record.get("purchases") or []
-    purchase = purchases[-1] if purchases else {}
-    link_domain = attacker["link_domain"].format(**fill)
-    body = template["body"].format(
-        name=record["name"],
-        product_id=purchase.get("ID", "近期訂單"),
-        bought_time=purchase.get("bought_time", "近期"),
-        link_domain=link_domain,
-        **fill,
+    if cta == "callback":
+        return f"請立即撥打客服專線 {attacker['callback']}"
+    if cta == "line":
+        return f"請立即加入 LINE 官方客服 {attacker['line_id']}"
+    domain = attacker["link_domain"].format(**fill)
+    return f"請立即前往 https://{domain}/{SCRIPTS[script_id]['path']}"
+
+
+def build_message(record, script_id, attacker_id, leak_id="", variant=0, cta=None,
+                  sent_at=None, source="", wave=None):
+    script = SCRIPTS[script_id]
+    attacker = ATTACKERS[attacker_id]
+    if not script_fits(record, script_id):
+        raise ValueError(f"record {record.get('id')} lacks the fields {script_id} needs")
+    cta = cta or _ctas(attacker_id, script_id)[0]
+    brand = VENDORS.get(record.get("vendor"), {"name": "本商城"})
+    fill = {"vendor_name": brand["name"], "vendor_slug": record.get("vendor") or "shop"}
+    order = order_for(record, script["needs"]) or {}
+    greeting = record.get("name") if "name" in script["needs"] else (
+        order.get("recipient_name") if "recipient_name" in script["needs"] else _any_name(record)
     )
+    values = {
+        "name": record.get("name") or "",
+        "recipient_name": order.get("recipient_name") or "",
+        "any_name": _any_name(record) or "",
+        "brand": brand["name"],
+        "sku": order.get("ID", ""),
+        "order_date": order.get("bought_time", "")[:10].replace("-", "/"),
+        "amount": f"NT${order['amount']:,}" if order.get("amount") else "",
+        "payment_method": order.get("payment_method", ""),
+        "address": order.get("address", ""),
+        "cta": cta_text(attacker_id, cta, script_id, fill),
+    }
+    subject, body = script["variants"][variant]
     tz = timezone(timedelta(hours=attacker["utc_offset_hours"]))
     sent_at = (sent_at or datetime.now(timezone.utc)).astimezone(tz)
 
@@ -248,22 +447,28 @@ def build_message(record, template_id, attacker_id, leak_id="", sent_at=None):
     message["From"] = Address(
         attacker["from_name"].format(**fill), addr_spec=attacker["from_addr"].format(**fill)
     )
-    message["To"] = Address(record["name"], addr_spec=record["email"])
+    message["To"] = Address(greeting or "", addr_spec=record["email"])
     if attacker["reply_to"]:
         message["Reply-To"] = attacker["reply_to"]
-    message["Subject"] = template["subject"]
+    message["Subject"] = subject.format(**values)
     message["Date"] = format_datetime(sent_at)
     message["Message-ID"] = make_msgid(domain=attacker["msgid_domain"])
     if attacker["mailer"]:
         message["X-Mailer"] = attacker["mailer"]
     # Ground truth for scoring only; analysis must ignore X-PPC-* headers.
     message["X-PPC-Simulation"] = "true"
-    message["X-PPC-Template"] = template_id
+    message["X-PPC-Template"] = script_id
+    message["X-PPC-Variant"] = str(variant)
+    message["X-PPC-Story"] = script["story"]
     message["X-PPC-Attacker"] = attacker_id
     if leak_id:
         message["X-PPC-Leak"] = leak_id
+    if source:
+        message["X-PPC-Source"] = source
+    if wave:
+        message["X-PPC-Wave"] = str(wave)
     message.set_content(
-        body + "\n\n" + attacker["signature"].format(**fill) + "\n\n" + FOOTER
+        body.format(**values) + "\n\n" + attacker["signature"].format(**fill) + "\n\n" + FOOTER
     )
     return message
 
@@ -276,11 +481,28 @@ def send_messages(planned, port=1025):
         return 0
     count = 0
     with smtplib.SMTP(SMTP_HOST, port, timeout=10) as smtp:
-        for record, attacker_id, leak_id, template_id in planned:
-            message = build_message(record, template_id, attacker_id, leak_id)
-            smtp.send_message(message, to_addrs=[record["email"]])
+        for item in planned:
+            message = build_message(
+                item["record"], item["script"], item["attacker"], item["leak_id"],
+                item["variant"], item["cta"], source=item["source"], wave=item["wave"],
+            )
+            smtp.send_message(message, to_addrs=[item["record"]["email"]])
             count += 1
     return count
+
+
+# --- Plan files and ground truth ------------------------------------------
+
+def save_plan(path, scenario, planned, sent_waves=()):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plan = {"scenario": scenario, "planned": planned, "sent_waves": sorted(sent_waves)}
+    path.write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def load_plan(path):
+    plan = json.loads(Path(path).read_text(encoding="utf-8"))
+    return plan["scenario"], plan["planned"], set(plan.get("sent_waves", []))
 
 
 def append_scenario(path, scenario):
@@ -292,48 +514,83 @@ def append_scenario(path, scenario):
 
 def print_summary(scenario, planned):
     for leak in scenario["leaks"]:
+        waves = ", ".join(f"{brand} w{wave}" for brand, wave in sorted(leak["brand_waves"].items(),
+                                                                        key=lambda item: item[1]))
         print(
-            f"{leak['leak_id']}: {leak['vendor']} leaked {len(leak['customer_ids'])}/"
-            f"{leak['vendor_customers']} customers on {leak['leak_date']} ({leak['fields']})"
+            f"{leak['leak_id']}: {leak['source']} ({leak['role']}, {leak['source_name']}) leaked "
+            f"{len(leak['customer_ids'])} canaries on {leak['leak_date']} ({leak['scope']}); brands: {waves}"
         )
     for campaign in scenario["campaigns"]:
-        print(
-            f"  {campaign['attacker']} bought {campaign['leak_id']}, "
-            f"mails {len(campaign['customer_ids'])} customers"
-        )
-    print(f"{len(planned)} messages planned")
+        print(f"  {campaign['attacker']} bought {campaign['leak_id']}, "
+              f"mails {len(campaign['customer_ids'])} customers")
+    counts = {}
+    for item in planned:
+        counts[item["wave"]] = counts.get(item["wave"], 0) + 1
+    print(f"{len(planned)} messages planned: " + ", ".join(f"wave {w}: {n}" for w, n in sorted(counts.items())))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=DEFAULT_CUSTOMERS_DB, help="customer SQLite database")
-    parser.add_argument("--seed", type=int, help="seed which vendors leak, when, and who buys them")
-    parser.add_argument("--leaks", type=positive_int, default=2, help="vendors that leak (default: 2)")
+    parser.add_argument("--seed", type=int, help="seed which sources leak, when, and who buys them")
+    parser.add_argument("--leaks", type=positive_int, default=2, help="sources that leak (default: 2)")
+    parser.add_argument("--source", action="append", choices=SOURCE_IDS, metavar="ID",
+                        help="make this brand or supplier leak; repeat for several (overrides --leaks)")
+    parser.add_argument("--waves", type=positive_int, default=2, help="waves to split brands into (default: 2)")
+    parser.add_argument("--plan", type=Path, help="save the plan here, or reuse it if it exists (needed for --wave)")
+    parser.add_argument("--new-plan", action="store_true", help="replace an existing --plan file")
+    parser.add_argument("--wave", type=positive_int, help="send only this wave of the --plan")
     parser.add_argument("--port", type=smtp_port, default=1025, help="local Mailpit SMTP port (default: 1025)")
     parser.add_argument("--scenario-log", type=Path, default=DEFAULT_SCENARIO_LOG,
-                        help="JSON Lines ground-truth log, one line per run")
-    parser.add_argument("--dry-run", action="store_true", help="print the plan without sending or logging")
+                        help="JSON Lines ground-truth log, one line per plan")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan without saving or sending")
     args = parser.parse_args(argv)
-    if not args.db.is_file():
-        print(f"Customer database not found: {args.db}. Run Faker.py first.", file=sys.stderr)
-        return 1
-    run_id = "run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if args.wave and not args.plan:
+        parser.error("--wave needs --plan, so later waves reuse the same plan")
     try:
-        customers = load_customers(args.db)
-        if not customers:
-            print("No customers found. Run Faker.py first.", file=sys.stderr)
-            return 1
-        scenario, planned = simulate_leaks(customers, random.Random(args.seed), args.leaks, run_id)
+        if args.plan and args.plan.is_file() and not args.new_plan:
+            scenario, planned, sent_waves = load_plan(args.plan)
+            print(f"Using the saved plan {args.plan} ({scenario['run_id']})")
+            created = False
+        else:
+            if not args.db.is_file():
+                print(f"Customer database not found: {args.db}. Run Faker.py first.", file=sys.stderr)
+                return 1
+            run_id = "run-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            scenario, planned = simulate_leaks(
+                load_customers(args.db), random.Random(args.seed), args.leaks, run_id,
+                args.source, args.waves,
+            )
+            sent_waves, created = set(), True
         print_summary(scenario, planned)
         if args.dry_run:
             return 0
-        sent = send_messages(planned, args.port)
-        append_scenario(args.scenario_log, scenario)
+        if created and args.plan:
+            save_plan(args.plan, scenario, planned)
+            append_scenario(args.scenario_log, scenario)
+            print(f"Saved the plan to {args.plan}; appended its ground truth to {args.scenario_log}")
+        if args.wave:
+            if args.wave in sent_waves:
+                print(f"Wave {args.wave} of this plan was already sent.", file=sys.stderr)
+                return 1
+            batch = [item for item in planned if item["wave"] == args.wave]
+        else:
+            if sent_waves:
+                print("Some waves of this plan were already sent; use --wave.", file=sys.stderr)
+                return 1
+            batch = planned
+        sent = send_messages(batch, args.port)
+        if args.plan:
+            save_plan(args.plan, scenario, planned,
+                      sent_waves | ({args.wave} if args.wave else {item["wave"] for item in planned}))
+        elif created:
+            append_scenario(args.scenario_log, scenario)
+            print(f"Appended the ground truth for {scenario['run_id']} to {args.scenario_log}")
     except (OSError, sqlite3.Error, smtplib.SMTPException, ValueError, KeyError) as error:
         print(f"Could not complete sending: {error}. Check Mailpit on localhost:{args.port}.", file=sys.stderr)
         return 1
-    print(f"Sent {sent} simulation emails to Mailpit at localhost:{args.port}")
-    print(f"Appended the ground truth for {run_id} to {args.scenario_log}")
+    label = f"wave {args.wave}" if args.wave else "all waves"
+    print(f"Sent {sent} simulation emails ({label}) to Mailpit at localhost:{args.port}")
     return 0
 
 

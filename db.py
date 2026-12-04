@@ -29,14 +29,19 @@ def init_customer_db(connection: sqlite3.Connection) -> None:
             registration_date TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
             purchases TEXT NOT NULL,
-            vendor TEXT NOT NULL DEFAULT ''
+            vendor TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT '',
+            phone TEXT NOT NULL DEFAULT ''
         )"""
     )
-    # Databases created before the vendor column existed get it added; their
-    # old rows keep an empty vendor and are skipped by the leak simulation.
+    # vendor: the brand (vendors.py). kind: the canary kind (member_only, buyer,
+    # gift, paid_cancelled). purchases: JSON list of orders, see Faker.py.
+    # Older databases get the missing columns; their old rows keep empty
+    # values and are skipped by the leak simulation.
     columns = {row[1] for row in connection.execute("PRAGMA table_info(customers)")}
-    if "vendor" not in columns:
-        connection.execute("ALTER TABLE customers ADD COLUMN vendor TEXT NOT NULL DEFAULT ''")
+    for column in ("vendor", "kind", "phone"):
+        if column not in columns:
+            connection.execute(f"ALTER TABLE customers ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
     connection.commit()
 
 
@@ -90,7 +95,8 @@ def load_customers(path: str | Path = DEFAULT_CUSTOMERS_DB) -> list[dict]:
     for row in rows:
         customer = dict(row)
         customer["purchases"] = json.loads(customer["purchases"])
-        customer.setdefault("vendor", "")  # pre-vendor databases opened read-only
+        for column in ("vendor", "kind", "phone"):
+            customer.setdefault(column, "")  # older databases opened read-only
         customers.append(customer)
     return customers
 
