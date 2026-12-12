@@ -18,6 +18,10 @@ Scenario for each run (DESIGN.md sections 3 and 4):
    brands, later waves the rest. With --plan, the plan is saved and each wave
    sent separately, so a demo can alert a brand before its own canaries are hit.
 
+With --notices N it instead sends N legitimate notices from the canaries'
+brands and suppliers (newsletters, order confirmations, receipts, shipping
+notices), to test the allowlist (legitimate.py).
+
 The ground truth is in X-PPC-* headers and data/scenarios.jsonl. Analysis code
 must not read either; they exist only to score the analysis afterwards.
 """
@@ -34,9 +38,10 @@ import smtplib
 import sqlite3
 import sys
 
-from db import DATA_DIR, DEFAULT_CUSTOMERS_DB, load_customers
-from vendors import (CANARY_KINDS, HOLDINGS, SOURCE_IDS, VENDORS, known_since,
-                     order_seen, source_info)
+from db import DATA_DIR, DEFAULT_CUSTOMERS_DB, load_customers, load_registry
+from legitimate import AUTHSERV_ID
+from vendors import (CANARY_KINDS, HOLDINGS, SUPPLIERS, VENDORS, known_since, order_seen, source_ids,
+                     source_info)
 
 
 SMTP_HOST = "127.0.0.1"
@@ -335,7 +340,8 @@ def simulate_leaks(customers, rng, leak_count=2, run_id="run", sources=None, wav
             source_info(source)  # raises on an unknown ID
         chosen = list(dict.fromkeys(sources))
     else:
-        chosen = rng.sample(SOURCE_IDS, min(leak_count, len(SOURCE_IDS)))
+        every_source = source_ids()
+        chosen = rng.sample(every_source, min(leak_count, len(every_source)))
 
     leaks, campaigns, planned = [], [], []
     for number, source in enumerate(chosen, start=1):
@@ -491,6 +497,93 @@ def send_messages(planned, port=1025):
     return count
 
 
+# --- Legitimate notices (allowlist test) ----------------------------------
+
+NOTICE_FOOTER = "【PPC 本機演練】此信模擬品牌或供應商寄出的正常通知，僅供 Mailpit 測試。\n"
+# What each party normally sends a customer whose data it holds, and the order
+# key the notice needs (None: no order needed).
+NOTICES = {
+    "brand": (None, "news", "{brand} 會員電子報：本週新品上架",
+              "{name} 您好：\n\n感謝您成為{brand}的會員。本週新品已上架，歡迎回到官網逛逛。\n"
+              "不想再收到電子報，可以到會員中心取消訂閱。"),
+    "platform": ("bought_time", "no-reply", "{brand} 訂單成立通知 {order_id}",
+                 "{name} 您好：\n\n您在{brand}的訂單 {order_id} 已成立，感謝您的購買。\n"
+                 "本信由{supplier}代{brand}寄出，請勿直接回覆。"),
+    "payment": ("paid_at", "receipt", "{supplier} 付款完成通知",
+                "{name} 您好：\n\n您在{brand}的付款已完成，交易序號 {payment_txn}。\n"
+                "如有疑問，請直接聯絡{brand}客服。"),
+    "logistics": ("shipped_at", "notice", "{supplier} 出貨通知：包裹 {tracking_no}",
+                  "{name} 您好：\n\n{brand}的包裹 {tracking_no} 已出貨，預計 1 到 2 天內送達。"),
+}
+
+
+def plan_notices(customers, rng, count):
+    """Pick count legitimate notices: a party only writes to canaries whose data it holds.
+
+    Returns dicts with record (the canary), role, source and order (None for
+    a newsletter). The brand writes to every canary; the platform about any
+    order, the payment provider about paid orders, logistics about shipped ones.
+    """
+    choices = []
+    for customer in customers:
+        brand = customer.get("vendor")
+        if brand not in VENDORS or customer.get("kind") not in CANARY_KINDS:
+            continue
+        for role in sorted(CANARY_KINDS[customer["kind"]]):
+            key = NOTICES[role][0]
+            orders = [o for o in customer.get("purchases") or [] if key and o.get(key)]
+            if key is None:
+                choices.append({"record": customer, "role": role, "source": brand, "order": None})
+            elif orders:
+                choices.append({"record": customer, "role": role,
+                                "source": VENDORS[brand]["suppliers"][role], "order": rng.choice(orders)})
+    if not choices:
+        raise ValueError("no canary can receive a notice; regenerate customers with Faker.py")
+    return [rng.choice(choices) for _ in range(count)]
+
+
+def build_notice(item, sent_at=None):
+    """A legitimate notice, with the Authentication-Results header our receiving server would add.
+
+    The sender is the party's own allowlisted domain and authentication
+    passes for it; see legitimate.py for why the header is trusted only from
+    our server.
+    """
+    record, role, source, order = item["record"], item["role"], item["source"], item["order"] or {}
+    brand = VENDORS[record["vendor"]]
+    party = brand if role == "brand" else SUPPLIERS[source]
+    _, local, subject, body = NOTICES[role]
+    values = {"name": record.get("name") or "顧客", "brand": brand["name"], "supplier": party["name"],
+              "order_id": order.get("order_id", ""), "payment_txn": order.get("payment_txn", ""),
+              "tracking_no": order.get("tracking_no", "")}
+    message = EmailMessage()
+    message["From"] = Address(party["name"], addr_spec=f"{local}@{party['domain']}")
+    message["To"] = Address(record.get("name") or "", addr_spec=record["email"])
+    message["Subject"] = subject.format(**values)
+    message["Date"] = format_datetime(sent_at or datetime.now(timezone.utc))
+    message["Message-ID"] = make_msgid(domain=party["domain"])
+    message["Authentication-Results"] = (
+        f"{AUTHSERV_ID}; spf=pass smtp.mailfrom={party['domain']}; dkim=pass header.d={party['domain']}"
+    )
+    message["X-PPC-Simulation"] = "true"
+    message["X-PPC-Legit"] = role
+    message["X-PPC-Source"] = source
+    message.set_content(body.format(**values) + "\n\n" + NOTICE_FOOTER)
+    return message
+
+
+def send_notices(notices, port=1025):
+    """Send planned notices to local Mailpit only, like send_messages()."""
+    if not 1 <= port <= 65535:
+        raise ValueError("SMTP port must be between 1 and 65535")
+    if not notices:
+        return 0
+    with smtplib.SMTP(SMTP_HOST, port, timeout=10) as smtp:
+        for item in notices:
+            smtp.send_message(build_notice(item), to_addrs=[item["record"]["email"]])
+    return len(notices)
+
+
 # --- Plan files and ground truth ------------------------------------------
 
 def save_plan(path, scenario, planned, sent_waves=()):
@@ -534,7 +627,7 @@ def main(argv=None):
     parser.add_argument("--db", type=Path, default=DEFAULT_CUSTOMERS_DB, help="customer SQLite database")
     parser.add_argument("--seed", type=int, help="seed which sources leak, when, and who buys them")
     parser.add_argument("--leaks", type=positive_int, default=2, help="sources that leak (default: 2)")
-    parser.add_argument("--source", action="append", choices=SOURCE_IDS, metavar="ID",
+    parser.add_argument("--source", action="append", metavar="ID",
                         help="make this brand or supplier leak; repeat for several (overrides --leaks)")
     parser.add_argument("--waves", type=positive_int, default=2, help="waves to split brands into (default: 2)")
     parser.add_argument("--plan", type=Path, help="save the plan here, or reuse it if it exists (needed for --wave)")
@@ -544,10 +637,16 @@ def main(argv=None):
     parser.add_argument("--scenario-log", type=Path, default=DEFAULT_SCENARIO_LOG,
                         help="JSON Lines ground-truth log, one line per plan")
     parser.add_argument("--dry-run", action="store_true", help="print the plan without saving or sending")
+    parser.add_argument("--notices", type=positive_int, metavar="N",
+                        help="send N legitimate notices from brands and suppliers instead of phishing")
     args = parser.parse_args(argv)
+    if args.notices:
+        return notices_main(args)
     if args.wave and not args.plan:
         parser.error("--wave needs --plan, so later waves reuse the same plan")
     try:
+        if args.db.is_file():
+            load_registry(args.db)  # brand names and suppliers used in the mail
         if args.plan and args.plan.is_file() and not args.new_plan:
             scenario, planned, sent_waves = load_plan(args.plan)
             print(f"Using the saved plan {args.plan} ({scenario['run_id']})")
@@ -591,6 +690,29 @@ def main(argv=None):
         return 1
     label = f"wave {args.wave}" if args.wave else "all waves"
     print(f"Sent {sent} simulation emails ({label}) to Mailpit at localhost:{args.port}")
+    return 0
+
+
+def notices_main(args):
+    """SendMail.py --notices N: legitimate mail only, no leak and no plan."""
+    if not args.db.is_file():
+        print(f"Customer database not found: {args.db}. Run Faker.py first.", file=sys.stderr)
+        return 1
+    try:
+        load_registry(args.db)
+        notices = plan_notices(load_customers(args.db), random.Random(args.seed), args.notices)
+        roles = {}
+        for item in notices:
+            roles[item["role"]] = roles.get(item["role"], 0) + 1
+        print(f"{len(notices)} legitimate notices planned: "
+              + ", ".join(f"{role} {n}" for role, n in sorted(roles.items())))
+        if args.dry_run:
+            return 0
+        sent = send_notices(notices, args.port)
+    except (OSError, sqlite3.Error, smtplib.SMTPException, ValueError, KeyError) as error:
+        print(f"Could not send notices: {error}. Check Mailpit on localhost:{args.port}.", file=sys.stderr)
+        return 1
+    print(f"Sent {sent} legitimate notices to Mailpit at localhost:{args.port}")
     return 0
 
 

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Run the whole CanaryOrder demo through local Mailpit with one command.
 
-Steps: generate canaries (Faker.py) -> plan a leak at a supplier and send wave 1
-(SendMail.py) -> capture mail (CatchMail.py) -> infer the source and alerts
-(DetectSource.py); then, with --wave 2 or --wave all, send the next wave and
-analyse again. Files go to --dir (default demo/, which git ignores).
+Steps: generate canaries (Faker.py) -> send legitimate notices from brands and
+suppliers, then plan a leak at a supplier and send wave 1 (SendMail.py) ->
+capture mail (CatchMail.py) -> leave out allowlisted mail and infer the source
+and alerts (DetectSource.py); then, with --wave 2 or --wave all, send the next
+wave and analyse again. Files go to --dir (default demo/, which git ignores).
 
     python run_demo.py                 # wave 1 only: watch the alert appear
     python run_demo.py --wave 2        # later: send wave 2 of the same plan
     python run_demo.py --wave all      # both waves at once
     python run_demo.py --reset         # start over with new canaries and a new plan
+    python run_demo.py --new-brand     # then: a new brand joins and its platform leaks
 
 Mailpit must be running on 127.0.0.1 (SMTP 1025, API 8025). Mail already in
 Mailpit to other addresses shows up as mail to unknown addresses; add
@@ -17,6 +19,7 @@ Mailpit to other addresses shows up as mail to unknown addresses; add
 """
 
 import argparse
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
 import sys
@@ -26,9 +29,16 @@ import requests
 import CatchMail
 import DetectSource
 import Faker as generator
+import ManageBrands
 import SendMail
+import vendors
+from db import load_registry
 
 MAILPIT_API = "http://127.0.0.1:8025/api/v1/messages"
+# The brand --new-brand adds: on platform-y, so it shares a platform with other
+# brands, and it started a year ago, so its canaries can be in a leak.
+NEW_BRAND = ("sunrise", "日出市集", "sunrise-market.test", "platform-y", "payment-q", "logistics-m")
+NEW_BRAND_HISTORY = timedelta(days=365)
 
 
 def step(title):
@@ -39,13 +49,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", type=Path, default=Path("demo"), help="folder for the demo files (default: demo)")
     parser.add_argument("--wave", choices=("1", "2", "all"), default="1", help="which wave to send (default: 1)")
-    parser.add_argument("--source", default="platform-x", choices=SendMail.SOURCE_IDS,
-                        help="brand or supplier that leaks (default: platform-x)")
+    parser.add_argument("--source", default="platform-x",
+                        help="brand or supplier ID that leaks (default: platform-x; see ManageBrands.py list)")
     parser.add_argument("--count", type=int, default=150, help="canary customers (default: 150)")
     parser.add_argument("--seed", type=int, default=1, help="seed for canaries and the plan (default: 1)")
+    parser.add_argument("--notices", type=int, default=20,
+                        help="legitimate notices sent with wave 1, to show the allowlist (default: 20; 0: none)")
     parser.add_argument("--reset", action="store_true", help="delete the demo folder's files and start over")
     parser.add_argument("--clear-mailpit", action="store_true", help="delete ALL messages in Mailpit first")
+    parser.add_argument("--new-brand", action="store_true",
+                        help="after the demo: add the brand sunrise (日出市集), make its canaries, "
+                             "leak its platform platform-y and analyse")
     args = parser.parse_args(argv)
+    if args.new_brand and args.reset:
+        parser.error("run --reset first, then --new-brand")
 
     folder = args.dir
     customers, emails = folder / "customers.db", folder / "emails.db"
@@ -64,6 +81,9 @@ def main(argv=None):
               "Start it with: docker start mailpit", file=sys.stderr)
         return 1
 
+    if args.new_brand:
+        return new_brand_demo(args, folder, customers, emails, truth)
+
     if not customers.exists():
         step("1. Generate canary customers")
         if generator.main(["--count", str(args.count), "--seed", str(args.seed), "--db", str(customers),
@@ -72,6 +92,10 @@ def main(argv=None):
 
     waves = ["1", "2"] if args.wave == "all" else [args.wave]
     for wave in waves:
+        if wave == "1" and args.notices > 0:
+            step(f"2a. Send {args.notices} legitimate notices from brands and suppliers")
+            if SendMail.main(["--db", str(customers), "--seed", str(args.seed), "--notices", str(args.notices)]):
+                return 1
         step(f"2. Send wave {wave} of a leak at {args.source}")
         code = SendMail.main(["--db", str(customers), "--seed", str(args.seed), "--source", args.source,
                               "--plan", str(plan), "--wave", wave, "--scenario-log", str(truth)])
@@ -91,6 +115,42 @@ def main(argv=None):
           f"--customers-db {customers} --emails-db {emails} --truth {truth}")
     if waves == ["1"]:
         print("Then send wave 2:  python run_demo.py --wave 2")
+    return 0
+
+
+def new_brand_demo(args, folder, customers, emails, truth):
+    """A brand joins with one command, gets canaries, and its shared platform leaks."""
+    brand, name, domain, platform, payment, logistics = NEW_BRAND
+    if not customers.exists():
+        print("Run the demo first: python run_demo.py --reset", file=sys.stderr)
+        return 1
+    load_registry(customers)
+    if brand in vendors.VENDORS:
+        print(f"{name} ({brand}) already joined; start over with: python run_demo.py --reset", file=sys.stderr)
+        return 1
+    joined = (datetime.now(timezone.utc) - NEW_BRAND_HISTORY).date().isoformat()
+    step(f"N1. Add the brand {name} ({brand})")
+    if ManageBrands.main(["--db", str(customers), "add-brand", brand, "--name", name, "--domain", domain,
+                          "--platform", platform, "--payment", payment, "--logistics", logistics,
+                          "--joined", joined]):
+        return 1
+    step(f"N2. Generate canaries for {name}")
+    if generator.main(["--brand", brand, "--count", "20", "--seed", str(args.seed), "--db", str(customers),
+                       "--email-list", str(folder / "emails.txt")]):
+        return 1
+    step(f"N3. Send every wave of a leak at {platform}")
+    if SendMail.main(["--db", str(customers), "--seed", str(args.seed), "--source", platform,
+                      "--plan", str(folder / "plan-new-brand.json"), "--new-plan",
+                      "--scenario-log", str(truth)]):
+        return 1
+    step("N4. Capture mail from Mailpit")
+    if CatchMail.main(["--db", str(emails)]):
+        return 1
+    step("N5. Infer the leak sources")
+    if DetectSource.main(["--customers-db", str(customers), "--emails-db", str(emails), "--truth", str(truth)]):
+        return 1
+    step("Next")
+    print(f"Reload the dashboard (F5) and pick 品牌：{name}.")
     return 0
 
 

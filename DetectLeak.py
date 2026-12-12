@@ -38,7 +38,8 @@ import sqlite3
 import sys
 
 from db import (DATA_DIR, DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages,
-                ground_truth_headers, load_customers)
+                ground_truth_headers, load_customers, load_registry)
+import legitimate
 from vendors import VENDORS
 
 
@@ -316,13 +317,21 @@ def main(argv=None):
                         help="score against the simulation log (default path if given without a value)")
     args = parser.parse_args(argv)
     try:
-        reports, summary = attribute_leaks(all_messages(args.emails_db), load_customers(args.customers_db))
+        load_registry(args.customers_db)
+        customers = load_customers(args.customers_db)
+        messages, verdicts = legitimate.split(all_messages(args.emails_db), customers)
+        if verdicts:
+            legitimate.print_summary(verdicts, len(messages))
+        reports, summary = attribute_leaks(messages, customers)
         print_report(reports, summary)
         if args.truth:
-            messages = all_messages(args.emails_db)
-            delivered = delivered_pairs(messages, load_customers(args.customers_db),
-                                        ground_truth_headers(args.emails_db))
+            truth_headers = ground_truth_headers(args.emails_db)
+            delivered = delivered_pairs(messages, customers, truth_headers)
             print_evaluation(*evaluate(reports, load_truth(args.truth), delivered))
+            allow = legitimate.score(verdicts, truth_headers)
+            if allow["notices"] or allow["phishing_allowed"]:
+                print(f"  allowlist: {allow['recognised']}/{allow['notices']} legitimate notices recognised; "
+                      f"{allow['phishing_allowed']} phishing message(s) wrongly allowlisted")
     except (OSError, sqlite3.Error, ValueError, KeyError) as error:
         print(f"Could not analyse leaks: {error}", file=sys.stderr)
         return 1

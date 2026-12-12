@@ -17,9 +17,12 @@ import sqlite3
 
 import streamlit as st
 
-from db import DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers
-from incidents import (BASIS_LABELS, ROLE_LABELS, brand_name, build, incidents_for_brand, report_markdown,
-                       source_label)
+from db import (DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers,
+                load_registry)
+from incidents import (BASIS_LABELS, ROLE_LABELS, VERDICT_LABELS, brand_name, build, incidents_for_brand,
+                       report_markdown, source_label, verdict_text)
+import legitimate
+import vendors
 from vendors import SUPPLIERS, VENDORS, brands_using
 
 ALL_VIEW = "CanaryOrder 營運中心（全部品牌）"
@@ -35,7 +38,7 @@ def parse_args():
 
 
 ANALYSIS_FILES = ("incidents.py", "DetectLeak.py", "DetectSource.py", "DetectSender.py",
-                  "DetectSimilar.py", "vendors.py", "db.py")
+                  "DetectSimilar.py", "legitimate.py", "vendors.py", "db.py")
 
 
 def code_version():
@@ -48,6 +51,7 @@ def code_version():
 def load(customers_path: str, emails_path: str, customers_mtime: float, emails_mtime: float,
          analysis_version: float):
     """Analyse once per database and code version; all three are part of the cache key."""
+    load_registry(customers_path)  # brands, suppliers and the allowlist are part of the canary database
     return build(all_messages(emails_path), load_customers(customers_path))
 
 
@@ -58,7 +62,16 @@ def window_text(item):
     return f"不早於 {item['leak_after']}{likely}，一定早於 {item['leak_before']}"
 
 
+def flagged(data, view_brand=None):
+    """Spoofed or unexpected messages (legitimate.py), to this brand's canaries if one is given."""
+    return {mid: v for mid, v in data["verdicts"].items()
+            if v["status"] != "legitimate" and (not view_brand or view_brand in v["brands"])}
+
+
 def show_banners(data, view_brand):
+    warnings = flagged(data, view_brand)
+    if warnings:
+        st.warning(f"{len(warnings)} 封寄到誘餌的信冒用或異常使用白名單上的寄件網域，請見「正常信件與白名單」。")
     if not view_brand:
         if data["alerts"]:
             st.warning(f"目前有 {len(data['alerts'])} 則聯防通知待發送，請見「事件總覽」。")
@@ -82,7 +95,10 @@ def source_label_role(source):
 
 def overview(data, incidents, view_brand):
     summary = data["summary"]
-    cols = st.columns(5)
+    cols = st.columns(6)
+    legit = [v for v in data["verdicts"].values()
+             if v["status"] == "legitimate" and (not view_brand or view_brand in v["brands"])]
+    cols[5].metric("正常信件（白名單，不列入分析）", len(legit))
     if view_brand:
         mine = next((r for r in data["brand_reports"] if r["vendor"] == view_brand), None)
         cols[0].metric("你的誘餌被打到", mine["canaries_hit"] if mine else 0)
@@ -239,10 +255,57 @@ def suppliers(data):
         })
     st.dataframe(rows, hide_index=True, width="stretch")
     st.subheader("品牌與供應商對應表")
+    st.caption("存在誘餌資料庫的 brands 表；新增品牌用 ManageBrands.py add-brand，不用改程式。")
     st.dataframe([{
         "品牌": info["name"],
         **{ROLE_LABELS[role]: SUPPLIERS[s]["name"] for role, s in info["suppliers"].items()},
+        "開始使用": info.get("joined") or "—",
     } for info in VENDORS.values()], hide_index=True, width="stretch")
+
+
+def allowlist(data, view_brand):
+    st.caption("誘餌對品牌和供應商來說是一般顧客，也會收到電子報、訂單、付款和出貨通知。"
+               "寄件網域在白名單上、通過驗證，而且寄件方本來就該知道這個誘餌，才算正常信件，不列入外洩分析。")
+    warnings = flagged(data, view_brand)
+    st.subheader("需要注意：冒用或異常使用白名單網域")
+    if warnings:
+        st.dataframe([{
+            "收到時間": data["messages"][mid]["received_at"][:19],
+            "寄件者": data["messages"][mid].get("sender_email", ""),
+            "判斷": VERDICT_LABELS[v["status"]],
+            "說明": verdict_text(v),
+            "誘餌的品牌": "、".join(brand_name(b) for b in v["brands"]),
+            "主旨": data["messages"][mid].get("subject", ""),
+        } for mid, v in warnings.items()], hide_index=True, width="stretch")
+        st.caption("這些信仍列入外洩分析：冒用網域本身就是詐騙；寄給不該知道的誘餌，表示寄件方持有不該有的資料。")
+    else:
+        st.info("沒有。")
+
+    st.subheader("正常信件（不列入分析）")
+    legit = {mid: v for mid, v in data["verdicts"].items()
+             if v["status"] == "legitimate" and (not view_brand or view_brand in v["brands"])}
+    if legit:
+        rows = sorted(({
+            "收到時間": data["messages"][mid]["received_at"][:19],
+            "寄件方": "、".join(source_label(s) for s in v["authenticated"]),
+            "寄件者": data["messages"][mid].get("sender_email", ""),
+            "誘餌的品牌": "、".join(brand_name(b) for b in v["brands"]),
+            "主旨": data["messages"][mid].get("subject", ""),
+        } for mid, v in legit.items()), key=lambda row: row["收到時間"], reverse=True)
+        st.dataframe(rows[:500], hide_index=True, width="stretch")
+        st.caption("寄件方的寄信帳號若被盜用，詐騙信也會通過驗證，所以正常信件仍保留在這裡供人工抽查。")
+    else:
+        st.info("沒有。")
+
+    st.subheader("寄件白名單")
+    sources = vendors.source_ids()
+    if view_brand:
+        sources = [view_brand] + list(VENDORS[view_brand]["suppliers"].values())
+    st.dataframe([{
+        "寄件方": source_label(s),
+        "白名單網域": "、".join(sorted(vendors.sender_domains(s))) or "—",
+    } for s in sources], hide_index=True, width="stretch")
+    st.caption("新增網域：python ManageBrands.py allow-sender <品牌或供應商 ID> --domain <網域>")
 
 
 def mail(data, incidents, view_brand):
@@ -265,6 +328,7 @@ def mail(data, incidents, view_brand):
         "主旨": m.get("subject", ""),
         "寄件來源": data["sender_of"].get(m["mailpit_id"], ""),
         "話術": data["script_of"].get(m["mailpit_id"], ""),
+        "白名單判斷": VERDICT_LABELS.get(data["verdicts"].get(m["mailpit_id"], {}).get("status"), "—"),
     } for m in messages[:500]], hide_index=True, width="stretch")
     picked = st.selectbox("閱讀信件", messages[:500],
                           format_func=lambda m: f"{m['received_at'][:19]}  {m.get('subject', '')}")
@@ -286,7 +350,8 @@ def scoring(args, data, emails_path, customers_path):
         st.info("請指定 SendMail.py 寫出的 scenarios.jsonl。")
         return
     messages = list(data["messages"].values())
-    delivered = delivered_pairs(messages, load_customers(customers_path), ground_truth_headers(emails_path))
+    truth_headers = ground_truth_headers(emails_path)
+    delivered = delivered_pairs(messages, load_customers(customers_path), truth_headers)
     rows, alert_rows = evaluate_sources(data["incidents"], load_truth(truth_path), delivered)
     labels = {"top": "推論正確", "tied": "在無法區分的來源中", "wrong": "推論錯誤", "not reached": "尚未收到信"}
     st.dataframe([{"外洩": r["leak_id"], "真正來源": source_label(r["source"]), "結果": labels[r["status"]]}
@@ -294,6 +359,10 @@ def scoring(args, data, emails_path, customers_path):
     if alert_rows:
         correct = sum(row["correct"] for row in alert_rows)
         st.write(f"聯防通知：{correct}/{len(alert_rows)} 則送到真正被外洩波及的品牌。")
+    allow = legitimate.score(data["verdicts"], truth_headers)
+    if allow["notices"] or allow["phishing_allowed"]:
+        st.write(f"白名單：模擬的正常通知 {allow['recognised']}/{allow['notices']} 封被認出；"
+                 f"{allow['phishing_allowed']} 封詐騙信被誤判為正常信件。")
 
 
 def main():
@@ -303,6 +372,11 @@ def main():
         st.header("CanaryOrder")
         customers_path = st.text_input("誘餌資料庫", value=args.customers_db)
         emails_path = st.text_input("信件資料庫（CatchMail.py）", value=args.emails_db)
+        if Path(customers_path).is_file():
+            try:
+                load_registry(customers_path)  # the brand list below comes from the database
+            except (sqlite3.Error, OSError) as error:
+                st.error(f"無法讀取品牌表：{error}")
         views = [ALL_VIEW] + list(VENDORS)
         view = st.selectbox("觀看身分", views,
                             format_func=lambda v: v if v == ALL_VIEW else f"品牌：{VENDORS[v]['name']}")
@@ -326,7 +400,7 @@ def main():
 
     incidents = data["incidents"] if not view_brand else incidents_for_brand(data, view_brand)[0]
     show_banners(data, view_brand)
-    tabs = st.tabs(["事件總覽", "事件詳情", "寄件來源與話術", "供應商調查", "原始信件"]
+    tabs = st.tabs(["事件總覽", "事件詳情", "寄件來源與話術", "供應商調查", "正常信件與白名單", "原始信件"]
                    + (["模擬評分"] if show_scoring else []))
     with tabs[0]:
         overview(data, incidents, view_brand)
@@ -337,9 +411,11 @@ def main():
     with tabs[3]:
         suppliers(data)
     with tabs[4]:
+        allowlist(data, view_brand)
+    with tabs[5]:
         mail(data, incidents, view_brand)
     if show_scoring:
-        with tabs[5]:
+        with tabs[6]:
             scoring(args, data, emails_path, customers_path)
 
 

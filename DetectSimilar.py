@@ -35,7 +35,9 @@ import sqlite3
 import sys
 
 from DetectSender import _header, group_senders, score
-from db import DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers
+import legitimate
+from db import (DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers,
+                load_registry)
 from vendors import VENDORS
 
 
@@ -269,8 +271,14 @@ def main(argv=None):
                         help="score clusters against the X-PPC-Template ground truth saved by CatchMail.py")
     args = parser.parse_args(argv)
     try:
-        messages = all_messages(args.emails_db)
-        known = known_values(load_customers(args.customers_db)) if args.customers_db.is_file() else ()
+        messages, known = all_messages(args.emails_db), ()
+        if args.customers_db.is_file():
+            load_registry(args.customers_db)
+            customers = load_customers(args.customers_db)
+            known = known_values(customers)
+            messages, verdicts = legitimate.split(messages, customers)
+            if verdicts:
+                legitimate.print_summary(verdicts, len(messages))
         reports, sender_groups, matrix = analyse(messages, args.threshold, known)
         print_report(reports, sender_groups, matrix, args.threshold)
         if args.like:

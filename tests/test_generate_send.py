@@ -12,7 +12,7 @@ import Faker as generator
 import SendMail
 from db import load_customers
 from fixtures import full_record, pick, sample_customers, simulate
-from vendors import (CANARY_KINDS, HOLDINGS, SUPPLIERS, VENDOR_IDS, VENDORS,
+from vendors import (CANARY_KINDS, HOLDINGS, SUPPLIERS, VENDORS, brand_ids,
                      brands_using, source_info)
 
 
@@ -20,8 +20,8 @@ class SupplierTableTests(unittest.TestCase):
     def test_every_supplier_is_shared_and_brands_overlap_little(self):
         for supplier in SUPPLIERS:
             self.assertGreaterEqual(len(brands_using(supplier)), 2, supplier)
-        for n, first in enumerate(VENDOR_IDS):
-            for second in VENDOR_IDS[n + 1:]:
+        for n, first in enumerate(brand_ids()):
+            for second in brand_ids()[n + 1:]:
                 shared = set(VENDORS[first]["suppliers"].values()) & set(VENDORS[second]["suppliers"].values())
                 self.assertLessEqual(len(shared), 2, (first, second))
 
@@ -48,7 +48,7 @@ class CustomerGenerationTests(unittest.TestCase):
             self.assertEqual({c["kind"] for c in customers}, set(CANARY_KINDS))
             now = datetime.now(timezone.utc)
             for customer in customers:
-                self.assertIn(customer["vendor"], VENDOR_IDS)
+                self.assertIn(customer["vendor"], brand_ids())
                 self.assertTrue(customer["phone"].startswith("0900-"))
                 if customer["kind"] == "member_only":
                     self.assertEqual(customer["purchases"], [])

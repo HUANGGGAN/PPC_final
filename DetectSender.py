@@ -40,7 +40,9 @@ import sqlite3
 import sys
 
 from DetectLeak import find_canary_hits
-from db import DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers
+import legitimate
+from db import (DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers,
+                load_registry)
 
 
 STRONG_FEATURES = ("reply_to", "message_id_domain", "link_domains", "callback_numbers", "line_ids",
@@ -253,7 +255,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         messages = all_messages(args.emails_db)
-        customers = load_customers(args.customers_db) if args.customers_db.is_file() else []
+        customers = []
+        if args.customers_db.is_file():
+            load_registry(args.customers_db)
+            customers = load_customers(args.customers_db)
+            messages, verdicts = legitimate.split(messages, customers)
+            if verdicts:
+                legitimate.print_summary(verdicts, len(messages))
         groups = group_senders(messages, canary_phones(customers))
         reports = describe_groups(messages, groups, customers)
         print_report(reports)

@@ -12,7 +12,9 @@ from faker import Faker as FakerFactory
 
 from Faker import fake_phone, make_order
 import SendMail
-from vendors import CANARY_KINDS, VENDOR_IDS
+from vendors import CANARY_KINDS, DEFAULT_VENDORS
+
+BRANDS = tuple(DEFAULT_VENDORS)  # the default brand table, in order
 
 KINDS = tuple(CANARY_KINDS)
 RECEIVED = datetime(2026, 11, 25, tzinfo=timezone.utc)
@@ -28,8 +30,8 @@ def sample_customers(count=40, seed=0):
     rng = random.Random(seed)
     customers = []
     for index in range(count):
-        brand = VENDOR_IDS[index % len(VENDOR_IDS)]
-        kind = KINDS[(index // len(VENDOR_IDS)) % len(KINDS)]
+        brand = BRANDS[index % len(BRANDS)]
+        kind = KINDS[(index // len(BRANDS)) % len(KINDS)]
         registered = date(2025, 1, 1) + timedelta(days=15 * index)
         name, phone = f"顧客{index}", fake_phone(rng)
         purchases = []

@@ -25,10 +25,14 @@ similar-script groups; an incident layer; and a Chinese dashboard
 
 ## Simulation model
 
-- **Brands and suppliers** (`vendors.py`): five fictional brands, each using
-  one of two shop platforms, one of two payment providers and one of two
-  logistics companies (a fixed table, so the brands that get hit narrow down
-  the supplier). `HOLDINGS` lists which fields each party holds: the platform
+- **Brands and suppliers** (`vendors.py`, stored in the canary database):
+  five fictional brands by default, each using one of two shop platforms, one
+  of two payment providers and one of two logistics companies (chosen so the
+  brands that get hit narrow down the supplier). The table lives in the
+  `brands`, `suppliers` and `sender_domains` tables of `customers.db`; a new
+  database gets the defaults, and `ManageBrands.py` adds brands, suppliers and
+  allowlisted sender domains without code changes. A brand may not use the
+  same three suppliers as another brand. `HOLDINGS` lists which fields each party holds: the platform
   holds everything, payment holds names, amounts and payment details, logistics
   holds recipients, addresses and tracking numbers.
 - **Canaries** (`Faker.py`): every customer belongs to one brand and is one of
@@ -36,7 +40,10 @@ similar-script groups; an incident layer; and a Chinese dashboard
   separate canary recipient) and `paid_cancelled` (paid, never shipped). Orders
   carry the platform's order ID, the payment transaction ID and the tracking
   number, each with its supplier's prefix, and the times each party first saw
-  them (ordered, paid, shipped).
+  them (ordered, paid, shipped). Every brand first gets at least
+  `--min-per-kind` canaries of each kind (default 5, existing ones count), so
+  no kind of evidence is missing by chance; the rest of `--count` is random.
+  A count too small for the minimum is spread evenly and the shortfall printed.
 - **Leaks** (`SendMail.py`): each run picks `--leaks` sources among brands and
   suppliers, or `--source ID` forces them. A supplier leak exposes every brand
   using it. A source leaks only the fields it holds and the canaries it knew by
@@ -49,6 +56,17 @@ similar-script groups; an incident layer; and a Chinese dashboard
   domain, call-back number and LINE ID, and favourite scripts. An attacker uses
   any of its scripts whose needed fields the leak covers, whatever the source,
   so the story does not reveal where the data came from.
+- **Legitimate notices** (`SendMail.py --notices N`): newsletters, order
+  confirmations, payment receipts and shipping notices from the parties that
+  hold each canary, with the `Authentication-Results` header our receiving
+  server would add. `legitimate.py` leaves such mail out of every analysis
+  only if its From domain is allowlisted for a party expected to know that
+  canary and exactly one `Authentication-Results` header from our server
+  (`mx.canaryorder.test`) shows aligned DKIM or SPF passing. Allowlisted domains
+  that fail authentication are flagged as spoofed, and authenticated mail to a
+  canary the sender should not know as unexpected; both stay in the analysis.
+  A real receiving server must strip incoming `Authentication-Results` headers
+  that claim our server's name (RFC 8601, section 5); Mailpit adds none.
 - **Waves**: a leak's brands are split into `--waves` waves. With `--plan
   FILE`, the plan is saved and `--wave N` sends one wave at a time, so a demo
   can show a brand being warned before its own canaries are hit.
@@ -91,10 +109,13 @@ accounts or check whether those addresses exist. Message links use the reserved
 ### One command
 
 ```bash
-python run_demo.py --reset    # canaries, wave 1 of a leak at platform-x, capture, source inference
+python run_demo.py --reset    # canaries, 20 legitimate notices, wave 1 of a leak at platform-x, capture, source inference
 python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
-python run_demo.py --wave 2   # later: wave 2 of the same plan, then press 重新分析 in the dashboard
+python run_demo.py --wave 2   # later: wave 2 of the same plan, then reload the dashboard (F5)
+python run_demo.py --new-brand  # then: add the brand sunrise, plant its canaries, leak its platform platform-y
 ```
+
+The step-by-step presentation script (in Chinese) is `docs/DEMO.md`.
 
 `Dashboard.py` is the Chinese dashboard for brand owners: incident overview,
 incident detail with evidence, time window, recommended actions and a
@@ -106,6 +127,18 @@ it. `incidents.py` joins every analysis into incidents through Mailpit IDs: one
 incident per inferred leak source. `--clear-mailpit` makes `run_demo.py` delete
 every message in Mailpit first.
 
+### A new brand
+
+```bash
+python ManageBrands.py --db demo/customers.db add-brand sunrise --name 日出市集 --domain sunrise-market.test --platform platform-y --payment payment-q --logistics logistics-m
+python Faker.py --db demo/customers.db --email-list demo/emails.txt --brand sunrise --count 20
+python ManageBrands.py --db demo/customers.db allow-sender sunrise --domain news.sunrise-market.test
+python ManageBrands.py --db demo/customers.db list
+```
+
+A brand's canaries register from the day it joined (`--joined`, default
+today), so a brand that joins today starts with member-only canaries.
+
 ### Step by step
 
 Generate customers, simulate leaks and send the attackers' mail, and capture
@@ -115,6 +148,7 @@ the messages:
 python Faker.py --count 100 --seed 42
 python SendMail.py --seed 42 --dry-run   # optional: print the plan only
 python SendMail.py --seed 42
+python SendMail.py --seed 42 --notices 20   # optional: legitimate notices, to test the allowlist
 python CatchMail.py
 python DetectLeak.py --truth   # which brands' canaries were hit and when, scored against the ground truth
 python DetectSource.py --truth # which party probably leaked, and which brands to warn
@@ -257,6 +291,7 @@ API marks that message as read in Mailpit.
 
 | File | Table or contents |
 | --- | --- |
+| `data/customers.db` (registry) | `brands` (ID, name, domain, platform, payment and logistics supplier IDs, `joined`), `suppliers` (ID, role, name, two-letter `id_prefix`, sending domain), `sender_domains` (allowlist: brand or supplier ID and a domain it sends legitimate mail from) |
 | `data/customers.db` | `customers`: ID, name, registration date (`YYYY-MM-DD`), email, phone, brand (`vendor`, from `vendors.py`), canary `kind`, and `purchases` as a JSON list of orders: item `ID`, `bought_time`, `order_id`, `amount`, `payment_method`, `installments`, `paid_at`, `payment_txn`, `status`, `shipped_at`, `tracking_no`, `recipient_name`, `recipient_phone`, `address` |
 | `--plan` file | The saved plan: ground-truth scenario, every planned message, and the waves already sent |
 | `data/emails.txt` | One generated customer email address per line |

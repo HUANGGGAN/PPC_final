@@ -4,6 +4,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import random
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,8 +12,10 @@ from unittest.mock import patch
 from streamlit.testing.v1 import AppTest
 
 import incidents
-from db import connect_database, init_customer_db, init_mail_db
-from fixtures import sample_customers, simulate, truth
+import SendMail
+import vendors
+from db import add_brand, connect_database, init_customer_db, init_mail_db
+from fixtures import captured, sample_customers, simulate, truth
 
 DASHBOARD = str(Path(__file__).resolve().parent.parent / "Dashboard.py")
 
@@ -105,6 +108,41 @@ class IncidentTests(unittest.TestCase):
 
 
 class DashboardTests(unittest.TestCase):
+    def tearDown(self):
+        vendors.reset_registry()  # the dashboard loads the test database's brand table
+
+    def test_dashboard_lists_a_new_brand_and_the_allowlist(self):
+        customers = sample_customers()
+        scenario, _, rows, messages = wave_one_of_platform_x(customers)
+        notices = [SendMail.build_notice(item) for item in SendMail.plan_notices(customers, random.Random(2), 6)]
+        spoofed = SendMail.build_notice(SendMail.plan_notices(customers, random.Random(3), 1)[0])
+        del spoofed["Authentication-Results"]
+        extra = notices + [spoofed]
+        rows = rows + [captured(m, 800 + n) for n, m in enumerate(extra)]
+        messages = messages + extra
+        with tempfile.TemporaryDirectory() as directory:
+            customers_db, emails_db, truth_log = write_databases(directory, customers, rows, messages, scenario)
+            with closing(connect_database(customers_db)) as connection:
+                add_brand(connection, "sunrise", "日出市集", "sunrise-market.test",
+                          {"platform": "platform-y", "payment": "payment-q", "logistics": "logistics-m"},
+                          "2026-06-01")
+            env = {"CANARY_CUSTOMERS_DB": customers_db, "CANARY_EMAILS_DB": emails_db, "CANARY_TRUTH": truth_log}
+            with patch.dict(os.environ, env):
+                app = AppTest.from_file(DASHBOARD, default_timeout=120)
+                app.run()
+                self.assertEqual(list(app.exception), [])
+                self.assertIn("品牌：日出市集", app.sidebar.selectbox[0].options)
+                self.assertIn("正常信件與白名單", [tab.label for tab in app.tabs])
+                metrics = {m.label: m.value for m in app.metric}
+                self.assertEqual(metrics["正常信件（白名單，不列入分析）"], "6")
+                self.assertEqual(metrics["事件"], "1")
+                self.assertTrue(any("冒用或異常使用白名單" in w.value for w in app.warning))
+                app.sidebar.selectbox[0].set_value("sunrise").run()
+                self.assertEqual(list(app.exception), [])
+                self.assertTrue(any("目前沒有與你相關的事件" in s.value for s in app.success))
+                app.sidebar.checkbox[0].check().run()
+                self.assertEqual(list(app.exception), [])
+
     def test_dashboard_renders_every_view(self):
         customers = sample_customers()
         scenario, _, rows, messages = wave_one_of_platform_x(customers)

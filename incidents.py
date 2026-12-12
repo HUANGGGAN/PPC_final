@@ -7,6 +7,10 @@ IDs, never by matching counts: which brands' canaries were hit and when
 (DetectSender.py) and which similar-script groups they belong to
 (DetectSimilar.py). See DESIGN.md section 5.4.
 
+Legitimate mail from a canary's brand and suppliers (legitimate.py) is left
+out of every analysis first; its verdicts, and the flagged spoofed or
+unexpected messages, are returned alongside the incidents.
+
 Like the analyses, this never reads the X-PPC-* ground truth.
 """
 
@@ -16,6 +20,7 @@ from DetectLeak import attribute_leaks
 from DetectSender import canary_phones, describe_groups, group_senders
 from DetectSimilar import DEFAULT_THRESHOLD, analyse, known_values
 from DetectSource import infer_sources
+import legitimate
 from vendors import VENDORS, source_info
 
 
@@ -24,6 +29,13 @@ BASIS_LABELS = {
     "shared supplier": "多個使用同一家供應商的品牌被打到；也可能是各品牌各自外洩",
     "single brand": "只有一個品牌被打到，無法排除品牌本身或它的其他供應商",
     "ambiguous": "多個來源都能解釋這些信，無法區分",
+}
+
+
+VERDICT_LABELS = {
+    "legitimate": "正常信件（白名單）",
+    "spoofed": "冒用白名單寄件網域（驗證未通過）",
+    "unexpected": "白名單寄件方寄給不該知道的誘餌",
 }
 
 
@@ -102,8 +114,22 @@ def recommendations(incident):
     return steps
 
 
+def verdict_text(verdict):
+    """One Chinese sentence for an allowlist verdict (legitimate.classify)."""
+    parties = "、".join(source_label(s) for s in (verdict["authenticated"] or verdict["sources"]))
+    if verdict["status"] == "legitimate":
+        return f"來自{parties}，寄件網域 {verdict['domain']} 在白名單上且通過驗證。"
+    if verdict["status"] == "spoofed":
+        return (f"寄件網域 {verdict['domain']} 屬於{parties}，但沒有通過 DKIM/SPF 驗證："
+                "有人冒用這個寄件網域。")
+    return (f"{parties}寄出通過驗證的信，但收件的誘餌不應該被它知道："
+            "它可能持有不該有的資料，或寄信帳號被盜用。")
+
+
 def build(messages, customers, threshold=DEFAULT_THRESHOLD):
     """Run every analysis once and join the results into incidents."""
+    every_message = messages
+    messages, verdicts = legitimate.split(messages, customers)
     sender_groups = group_senders(messages, canary_phones(customers))
     sender_reports = describe_groups(messages, sender_groups, customers)
     script_reports, _, _ = analyse(messages, threshold, known_values(customers), sender_groups)
@@ -117,7 +143,7 @@ def build(messages, customers, threshold=DEFAULT_THRESHOLD):
     for report in script_reports:
         for index in report["message_indexes"]:
             script_of[messages[index]["mailpit_id"]] = report["cluster"]
-    by_id = {message["mailpit_id"]: message for message in messages}
+    by_id = {message["mailpit_id"]: message for message in every_message}
     brand_report_of = {report["vendor"]: report for report in brand_reports}
 
     incidents = []
@@ -150,8 +176,11 @@ def build(messages, customers, threshold=DEFAULT_THRESHOLD):
         "messages": by_id,
         "sender_of": sender_of,
         "script_of": script_of,
+        "verdicts": verdicts,
         "summary": {
-            "messages": len(messages),
+            "messages": len(every_message),
+            "legitimate_messages": legitimate.counts(verdicts)["legitimate"],
+            "flagged_messages": sum(v["status"] != "legitimate" for v in verdicts.values()),
             "canary_messages": len(hit_messages),
             "unknown_messages": source_summary["unknown"],
             "brands_hit": len(brand_reports),

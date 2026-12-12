@@ -45,9 +45,11 @@ import sys
 
 from DetectLeak import (DEFAULT_TRUTH_LOG, _day, _message_text, delivered_pairs, find_canary_hits,
                         load_truth, quoted_purchases)
-from db import DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers
-from vendors import (CANARY_KINDS, ROLES, SOURCE_IDS, VENDOR_IDS, VENDORS, holders, known_since,
-                     order_seen, source_for, source_info)
+from db import (DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers,
+                load_registry)
+import legitimate
+from vendors import (CANARY_KINDS, ROLES, VENDORS, brand_ids, holders, known_since, order_seen,
+                     source_for, source_ids, source_info)
 
 
 FIELD_LABELS = {
@@ -127,7 +129,7 @@ def _role_names(roles):
 def _describe(source, covered, alternatives, items, customers):
     role, name, affected = source_info(source)
     hits = [items[i] for i in covered]
-    hit_brands = sorted({e["brand"] for e in hits}, key=VENDOR_IDS.index)
+    hit_brands = sorted({e["brand"] for e in hits}, key=brand_ids().index)
     hit_ids = {e["customer"]["id"] for e in hits}
     leak_after = max(e["candidates"][source] for e in hits)
     leak_before = min(e["received"] for e in hits)
@@ -207,7 +209,7 @@ def infer_sources(messages, customers):
                 coverage.setdefault(source, set()).add(index)
         size = max(len(covered) for covered in coverage.values())
         best = sorted((s for s, covered in coverage.items() if len(covered) == size),
-                      key=lambda s: (len(source_info(s)[2]), SOURCE_IDS.index(s)))
+                      key=lambda s: (len(source_info(s)[2]), source_ids().index(s)))
         primary = best[0]
         covered = coverage[primary]
         alternatives = [s for s in best[1:] if coverage[s] == covered]
@@ -313,8 +315,11 @@ def main(argv=None):
                         help="score against the simulation log (default path if given without a value)")
     args = parser.parse_args(argv)
     try:
-        messages = all_messages(args.emails_db)
+        load_registry(args.customers_db)
         customers = load_customers(args.customers_db)
+        messages, verdicts = legitimate.split(all_messages(args.emails_db), customers)
+        if verdicts:
+            legitimate.print_summary(verdicts, len(messages))
         sources, summary = infer_sources(messages, customers)
         print_report(sources, summary)
         if args.truth:
