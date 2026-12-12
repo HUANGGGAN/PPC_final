@@ -42,7 +42,7 @@
  ⑪ Dashboard.py     中文儀表板：事件總覽 → 事件詳情 → 寄件來源與話術 → 供應商調查 → 正常信件與白名單 → 原始信件；可切換「觀看身分」
 ```
 
-`run_demo.py` 一個指令跑完 ①–⑦。①–⑪ 全部都**實際透過 Mailpit 和瀏覽器跑過**。自動測試共 117 個，全部通過。
+`run_demo.py` 一個指令跑完 ①–⑦。①–⑪ 全部都**實際透過 Mailpit 和瀏覽器跑過**。自動測試共 121 個，全部通過。
 
 ## 每個檔案在做什麼
 
@@ -62,7 +62,7 @@
 | `DetectSender.py` | **寄件來源關聯群組**（共用基礎設施，不代表同一個人）：強特徵是 Reply-To、Message-ID 網域、連結網域、**回撥電話、LINE ID**（誘餌自己的電話會排除）、From、Return-Path；弱特徵是 X-Mailer、時區。`--truth` 會計分 | `emails.db` | 文字報告 |
 | `incidents.py` | **事件層**：每個可能來源就是一個事件，用 Mailpit ID 把命中品牌、寄件來源、話術關聯起來；依規則產生建議行動（聯絡哪家供應商、保存證據、通報 165、評估通知會員、發出聯防通知）；匯出 Markdown 事件報告 | 各分析程式 | 給儀表板使用 |
 | `Dashboard.py` | **中文儀表板**（給沒有資安背景的老闆看）：6 個分頁（含「正常信件與白名單」）；側邊欄可切換「觀看身分」為營運中心或某個品牌，品牌只看得到自己的事件和聯防通知；可下載事件報告；勾選後可顯示模擬評分。信件內容只以純文字顯示 | `customers.db`、`emails.db` | 網頁 http://localhost:8501 |
-| `run_demo.py` | **一鍵 Demo**：產生誘餌 → 寄 20 封正常通知和第一波詐騙信 → 收信 → 排除正常信件後推論來源；`--wave 2` 寄第二波；`--new-brand` 加入新品牌並模擬它的平台外洩；`--reset` 重來；`--clear-mailpit` 清空 Mailpit | — | `demo/` 資料夾 |
+| `run_demo.py` | **一鍵 Demo**：`--reset` 只做準備（產生誘餌、寄 20 封正常通知、收信，儀表板沒有警告）；不加參數寄第一波詐騙信 → 收信 → 排除正常信件後推論來源；`--wave 2` 寄第二波；`--new-brand` 加入新品牌並模擬它的平台外洩；`--reset` 重來；`--clear-mailpit` 清空 Mailpit | — | `demo/` 資料夾 |
 | `Experiment.py` | **嚴苛條件實驗**：只寄出部分名單、同時多起外洩、每種誘餌數量不同時，推論還剩多少準確率；不需要 Mailpit | — | 文字表格；`--out` 寫成 `docs/EXPERIMENT.md` |
 | `DetectSimilar.py` | **相似話術群組**：把姓名、地址、金額、編號、日期換成佔位符號，聯絡方式那一句換成 `<CTA>`，再用 3 字片段的 Jaccard 相似度分群；列出寄件來源和話術的交叉表；每群顯示**最低相似度**，串接造成的群會標示 `CHAINED`。`--like <ID>` 可以找出和某封信最像的信。`--truth` 會計分 | `emails.db`、`customers.db` | 文字報告 |
 
@@ -80,6 +80,7 @@
 | `test_incidents.py` | 事件用 Mailpit ID 正確關聯所有分析、品牌視角、建議行動和報告；**用 Streamlit AppTest 實際執行儀表板**的各種視角 |
 | `test_registry.py` | 新資料庫寫入預設品牌表、舊資料庫沿用預設表、用 `ManageBrands.py` 加品牌和供應商、拒絕不合規則的品牌、白名單網域增刪、`Faker.py --brand` 和開始使用日、新品牌被外洩時分析仍正確 |
 | `test_safety.py` | 產生的誘餌地址都在 `.test` 保留網域、沒有 `ppc.` 標記；寄信和正常通知遇到非保留網域時，連線前就整批拒絕 |
+| `test_run_demo.py` | `--reset` 只寄正常通知、不寄詐騙信；之後的第一、二波不再重寄正常通知；沒準備過時先準備再寄第一波 |
 | `test_experiment.py` | 實驗的每個條件都跑得完、證據從不排除真正來源、寄送比例 0 時一封都沒寄到 |
 | `test_kind_minimum.py` | 每個品牌每種誘餌至少 5 個（20 組亂數種子都成立）、有訂單的種類一定有訂單、`--count` 太少時平均分配並警告、第二次執行只補缺的、單一新品牌四種都有、`--min-per-kind 0` 關閉 |
 | `test_legitimate.py` | 正常通知只來自持有該誘餌資料的一方、正常信件不影響任何分析、冒用網域仍算命中、驗證標頭必須來自我們的伺服器且只有一個且對齊、子網域、寄給不該知道的誘餌會被標示、計分 |
@@ -140,15 +141,16 @@ docker start mailpit
 
 ```bash
 python run_demo.py --reset
-```
-
-第一波只打到部分品牌，終端機會顯示推論出平台 X，並提醒還沒被打到的品牌。接著開儀表板：
-
-```bash
 python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
 ```
 
-在側邊欄把「觀看身分」切到**星河商城**，就會看到聯防通知。然後寄第二波，再按瀏覽器的 F5（資料庫有變動就會重新分析）：
+`--reset` 只做準備：誘餌和 20 封正常通知，儀表板上沒有任何警告。接著寄第一波，再按瀏覽器的 F5：
+
+```bash
+python run_demo.py
+```
+
+第一波只打到部分品牌，推論出平台 X，並提醒還沒被打到的品牌。在側邊欄把「觀看身分」切到**星河商城**，就會看到聯防通知。然後寄第二波，再按瀏覽器的 F5（資料庫有變動就會重新分析）：
 
 ```bash
 python run_demo.py --wave 2

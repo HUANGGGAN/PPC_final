@@ -118,8 +118,9 @@ messages are marked as simulations.
 ### One command
 
 ```bash
-python run_demo.py --reset    # canaries, 20 legitimate notices, wave 1 of a leak at platform-x, capture, source inference
+python run_demo.py --reset    # setup only: canaries, 20 legitimate notices, capture; no phishing, no warnings
 python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
+python run_demo.py            # wave 1 of a leak at platform-x, capture, source inference; reload (F5)
 python run_demo.py --wave 2   # later: wave 2 of the same plan, then reload the dashboard (F5)
 python run_demo.py --new-brand  # then: add the brand sunrise, plant its canaries, leak its platform platform-y
 ```

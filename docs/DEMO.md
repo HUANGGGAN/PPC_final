@@ -1,13 +1,14 @@
 # Demo 腳本（約 4 分鐘）
 
-報告第 8 張投影片的現場操作。全部只要**三個指令**，其餘都在瀏覽器上看。
+報告第 8 張投影片的現場操作。上台前先重來一次，台上只要**三個指令**，其餘都在瀏覽器上看。
 
-**記法：重來 → 第二波 → 新品牌**
+**記法：上台前重來 → 第一波 → 第二波 → 新品牌**
 
 ```powershell
-python run_demo.py --reset --clear-mailpit
-python run_demo.py --wave 2
-python run_demo.py --new-brand
+python run_demo.py --reset --clear-mailpit   # 上台前：只有誘餌和正常通知，沒有任何警告
+python run_demo.py                           # 台上 1：第一波
+python run_demo.py --wave 2                  # 台上 2：第二波
+python run_demo.py --new-brand               # 台上 3：新品牌
 ```
 
 ---
@@ -26,7 +27,7 @@ python run_demo.py --new-brand
    .venv\Scripts\Activate.ps1
    ```
 
-3. 終端機 A：先跑一次第一個指令，讓 `demo/` 裡有資料，儀表板才打得開：
+3. 終端機 A：重來一次。這一步只產生 150 個誘餌、寄 20 封正常通知並收信，**不寄詐騙信**：
 
    ```powershell
    python run_demo.py --reset --clear-mailpit
@@ -37,6 +38,8 @@ python run_demo.py --new-brand
    ```powershell
    python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- --customers-db demo/customers.db --emails-db demo/emails.db --truth demo/scenarios.jsonl
    ```
+
+   開場畫面：收到 20 封信、全部是正常信件；事件 0、聯防通知 0，**沒有任何警告**。
 
    瀏覽器打開 <http://127.0.0.1:8501>，放大到投影看得清楚。
 
@@ -50,7 +53,8 @@ python run_demo.py --new-brand
 
 | 步驟 | 在哪裡 | 輸入／操作 | 畫面上看到 | 可以說 |
 |---|---|---|---|---|
-| 1 | 終端機 A | `python run_demo.py --reset --clear-mailpit` | 終端機跑完：產生 150 個誘餌、寄 20 封正常通知和第一波詐騙信、收信、分析 | 「一個指令：放誘餌、詐騙集團寄信、我們收信分析。」 |
+| 0 | 瀏覽器 | （開場） | 營運中心：20 封正常信件、事件 0、聯防通知 0，沒有警告 | 「誘餌已經放進五個品牌，現在一切正常。」 |
+| 1 | 終端機 A | `python run_demo.py` | 終端機跑完：詐騙集團寄第一波、我們收信、分析 | 「現在某個平台外洩，詐騙集團開始寄信。」 |
 | 1 | 瀏覽器 | 按 **F5** | 營運中心：事件 I1，可能來源**雲帆開店（開店平台）**；藍鯨購物、楓葉選物（品牌）被打到；20 封正常通知不列入分析 | 「品牌自己寄的出貨通知不會被誤判。」 |
 | 2 | 瀏覽器 | 側邊欄「觀看身分」→ **品牌：星河商城** | **黃色**聯防通知：同平台的品牌被打到，你還沒有 | 「星河還沒被打到，就先收到提醒。」 |
 | 3 | 瀏覽器 | 切回營運中心，「事件詳情」分頁 → 事件 I1 | 證據（27 封寄給只註冊的誘餌，排除金流、物流）、外洩時間區間、建議行動、下載事件報告 | 「每個結論都附證據和時間區間。」 |
@@ -66,6 +70,7 @@ python run_demo.py --new-brand
 ## 注意事項
 
 - **按 F5 就會重新分析**：儀表板發現資料庫有變動會自動重算，不用另外按「重新分析」。按 F5 後「觀看身分」會回到營運中心，要再切一次。
+- **上台前一定要先 `--reset`**：`--reset` 只做準備，不寄詐騙信；台上再用 `python run_demo.py` 寄第一波。`python run_demo.py` 不要跑兩次，否則第一波會再寄一次。
 - **`--new-brand` 只能跑一次**：再跑會提示「已經加入了」。要整個重來就從第一個指令開始。
 - 第 5 步終端機會出現一行 `Next: plant its canaries with python Faker.py ...`，這是加品牌程式的提示，`run_demo.py` 已經接著做了，可以忽略。
 - **Mailpit 沒開**：終端機會顯示 `Mailpit is not reachable`，執行 `docker start mailpit` 再試一次。

@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Run the whole CanaryOrder demo through local Mailpit with one command.
 
-Steps: generate canaries (Faker.py) -> send legitimate notices from brands and
-suppliers, then plan a leak at a supplier and send wave 1 (SendMail.py) ->
-capture mail (CatchMail.py) -> leave out allowlisted mail and infer the source
-and alerts (DetectSource.py); then, with --wave 2 or --wave all, send the next
-wave and analyse again. Files go to --dir (default demo/, which git ignores).
+Setup: generate canaries (Faker.py) -> send legitimate notices from brands and
+suppliers (SendMail.py) -> capture mail (CatchMail.py). The dashboard then shows
+the brands and normal mail but no warnings. Each wave: plan a leak at a
+supplier and send that wave (SendMail.py) -> capture mail -> leave out
+allowlisted mail and infer the source and alerts (DetectSource.py). Files go to
+--dir (default demo/, which git ignores).
 
-    python run_demo.py                 # wave 1 only: watch the alert appear
+    python run_demo.py --reset         # start over: setup only, no phishing yet
+    python run_demo.py                 # wave 1: watch the alert appear
     python run_demo.py --wave 2        # later: send wave 2 of the same plan
-    python run_demo.py --wave all      # both waves at once
-    python run_demo.py --reset         # start over with new canaries and a new plan
+    python run_demo.py --reset --wave all   # setup and both waves at once
     python run_demo.py --new-brand     # then: a new brand joins and its platform leaks
+
+Without --reset, setup runs first when the demo folder has no canaries yet.
 
 Mailpit must be running on 127.0.0.1 (SMTP 1025, API 8025). Mail already in
 Mailpit to other addresses shows up as mail to unknown addresses; add
@@ -48,13 +51,14 @@ def step(title):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", type=Path, default=Path("demo"), help="folder for the demo files (default: demo)")
-    parser.add_argument("--wave", choices=("1", "2", "all"), default="1", help="which wave to send (default: 1)")
+    parser.add_argument("--wave", choices=("1", "2", "all"),
+                        help="which wave to send (default: 1; with --reset: none, setup only)")
     parser.add_argument("--source", default="platform-x",
                         help="brand or supplier ID that leaks (default: platform-x; see ManageBrands.py list)")
     parser.add_argument("--count", type=int, default=150, help="canary customers (default: 150)")
     parser.add_argument("--seed", type=int, default=1, help="seed for canaries and the plan (default: 1)")
     parser.add_argument("--notices", type=int, default=20,
-                        help="legitimate notices sent with wave 1, to show the allowlist (default: 20; 0: none)")
+                        help="legitimate notices sent during setup, to show the allowlist (default: 20; 0: none)")
     parser.add_argument("--reset", action="store_true", help="delete the demo folder's files and start over")
     parser.add_argument("--clear-mailpit", action="store_true", help="delete ALL messages in Mailpit first")
     parser.add_argument("--new-brand", action="store_true",
@@ -63,6 +67,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.new_brand and args.reset:
         parser.error("run --reset first, then --new-brand")
+    if args.new_brand and args.wave:
+        parser.error("--new-brand sends its own leak; leave out --wave")
+    if args.wave is None and not args.reset:
+        args.wave = "1"
 
     folder = args.dir
     customers, emails = folder / "customers.db", folder / "emails.db"
@@ -89,13 +97,24 @@ def main(argv=None):
         if generator.main(["--count", str(args.count), "--seed", str(args.seed), "--db", str(customers),
                            "--email-list", str(folder / "emails.txt")]):
             return 1
+        if args.notices > 0:
+            step(f"1a. Send {args.notices} legitimate notices from brands and suppliers")
+            if SendMail.main(["--db", str(customers), "--seed", str(args.seed), "--notices", str(args.notices)]):
+                return 1
+        step("1b. Capture mail from Mailpit")
+        if CatchMail.main(["--db", str(emails)]):
+            return 1
+
+    if args.wave is None:
+        step("Next")
+        print("Setup done: canaries and normal mail, no phishing yet. Open the dashboard:")
+        print(f"  python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- "
+              f"--customers-db {customers} --emails-db {emails} --truth {truth}")
+        print("Then send wave 1:  python run_demo.py")
+        return 0
 
     waves = ["1", "2"] if args.wave == "all" else [args.wave]
     for wave in waves:
-        if wave == "1" and args.notices > 0:
-            step(f"2a. Send {args.notices} legitimate notices from brands and suppliers")
-            if SendMail.main(["--db", str(customers), "--seed", str(args.seed), "--notices", str(args.notices)]):
-                return 1
         step(f"2. Send wave {wave} of a leak at {args.source}")
         code = SendMail.main(["--db", str(customers), "--seed", str(args.seed), "--source", args.source,
                               "--plan", str(plan), "--wave", wave, "--scenario-log", str(truth)])
