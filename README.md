@@ -3,21 +3,27 @@
 > 中文說明：每個檔案做什麼、目前完成的流程，請看 [PROJECT_STATUS.md](PROJECT_STATUS.md)；
 > 下一版設計請看 [DESIGN.md](DESIGN.md)。
 
-This implements the pipeline in `Setup.md`, using `midterm_proposal.pdf` and
-`final.md` as background:
+The original proposal and notes are in `docs/archive/`. The pipeline:
 
 ```text
-Faker.py → data/customers.db + data/emails.txt
+ManageBrands.py → brands, suppliers and the allowlist in customers.db
+Faker.py → customers.db + emails.txt (canary customers)
                   ↓
-             SendMail.py → Mailpit SMTP :1025
+             SendMail.py → Mailpit SMTP :1025 (local only)
                                  ↓ HTTP API :8025
-                            CatchMail.py → data/emails.db → Display.py
+                            CatchMail.py → emails.db
+                                 ↓
+     legitimate.py, DetectLeak.py, DetectSource.py, DetectSender.py, DetectSimilar.py
+                                 ↓
+                 incidents.py → Dashboard.py (Chinese dashboard)
 ```
+
+`run_demo.py` runs the whole chain in `demo/`; see `docs/DEMO.md` for the
+presentation script. `data/` and `demo/` hold generated files and are not in git.
 
 The current scope: canary customers of five fictional brands that share shop
 platform, payment and logistics suppliers; a simulation of leaks at a brand or
-a supplier, bought by several attackers and sent in waves; email capture; a
-display of the latest ten messages; leak attribution (which brand's canaries
+a supplier, bought by several attackers and sent in waves; email capture; leak attribution (which brand's canaries
 were hit and roughly when); source inference (a brand or which supplier
 probably leaked) with cross-brand alerts; related sending-source groups; and
 similar-script groups; an incident layer; and a Chinese dashboard
@@ -89,7 +95,7 @@ package before creating the environment.
 
 Mailpit is expected to be running locally with SMTP on port **1025** and its web
 interface/API at [http://localhost:8025](http://localhost:8025). If it is already
-running, reuse it. Otherwise, the command from `final.md` starts a local instance:
+running, reuse it. Otherwise, this starts a local instance bound to the loopback interface only:
 
 ```bash
 docker run -d --name mailpit \
@@ -99,10 +105,13 @@ docker run -d --name mailpit \
 ```
 
 Use Mailpit's default capture behavior without SMTP forwarding or a relay.
-The sender connects only to the local machine. Generated recipients use real
-provider domains but are synthetic addresses; the simulation does not create
-accounts or check whether those addresses exist. Message links use the reserved
-`.test` domain and the messages are marked as simulations.
+The sender connects only to the local machine. Canary addresses are
+ordinary-looking names in reserved `.test` domains (`vendors.CANARY_MAIL_DOMAINS`),
+so none can belong to a real mailbox, and `SendMail.py` refuses to send to any
+address outside the reserved top-level domains (`.test`, `.example`, `.invalid`,
+`.localhost`) before it connects. Canaries made by an older version used public
+provider domains; regenerate them. Message links also use `.test` and the
+messages are marked as simulations.
 
 ## Run
 
@@ -116,6 +125,14 @@ python run_demo.py --new-brand  # then: add the brand sunrise, plant its canarie
 ```
 
 The step-by-step presentation script (in Chinese) is `docs/DEMO.md`.
+
+```bash
+python Experiment.py --runs 100 --out docs/EXPERIMENT.md
+```
+
+`Experiment.py` measures source inference under harsher conditions (attackers
+mailing only part of a list, two or three leaks at once, fewer canaries per
+kind) without Mailpit, and writes the table used on slide 9.
 
 `Dashboard.py` is the Chinese dashboard for brand owners: incident overview,
 incident detail with evidence, time window, recommended actions and a
@@ -154,7 +171,7 @@ python DetectLeak.py --truth   # which brands' canaries were hit and when, score
 python DetectSource.py --truth # which party probably leaked, and which brands to warn
 python DetectSender.py --truth # related sending-source groups, scored likewise
 python DetectSimilar.py --truth # similar-script groups, scored likewise
-python -m streamlit run Display.py --server.address 127.0.0.1
+python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- --truth data/scenarios.jsonl
 ```
 
 `DetectSimilar.py` compares subjects and bodies. It first replaces details
@@ -254,8 +271,9 @@ activated:
 python CatchMail.py --watch --interval 5
 ```
 
-Keep the capture process running while sending more mail. The display refresh
-only reads SQLite; it does not fetch Mailpit itself. Press Ctrl+C to stop either
+`CatchMail.py --watch` keeps capturing while more mail is sent. The dashboard
+only reads SQLite; it does not fetch Mailpit itself, and it re-analyses when a
+database file changes (reload the page). Press Ctrl+C to stop either
 long-running process.
 
 ### Useful options
@@ -270,10 +288,10 @@ python SendMail.py --source platform-x --seed 1 --plan data/plan.json --wave 1
 python SendMail.py --plan data/plan.json --wave 2
 
 # Use separate files for another demo.
-python Faker.py --count 20 --db data/demo_customers.db --email-list data/demo_emails.txt
-python SendMail.py --db data/demo_customers.db
-python CatchMail.py --db data/demo_inbox.db --base-url http://localhost:8025 --page-size 50
-python -m streamlit run Display.py --server.address 127.0.0.1 -- --db data/demo_inbox.db
+python Faker.py --count 100 --db data/other_customers.db --email-list data/other_emails.txt
+python SendMail.py --db data/other_customers.db
+python CatchMail.py --db data/other_emails.db --base-url http://localhost:8025 --page-size 50
+python -m streamlit run Dashboard.py --server.address 127.0.0.1 -- --customers-db data/other_customers.db --emails-db data/other_emails.db
 ```
 
 Run a script with `--help` for its options. Default data paths are anchored to the

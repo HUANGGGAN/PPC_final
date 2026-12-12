@@ -7,4 +7,4 @@ __pycache__/
 .codex/
 demo/
 .claude/
-.gitignore
+data/

@@ -40,8 +40,8 @@ import sys
 
 from db import DATA_DIR, DEFAULT_CUSTOMERS_DB, load_customers, load_registry
 from legitimate import AUTHSERV_ID
-from vendors import (CANARY_KINDS, HOLDINGS, SUPPLIERS, VENDORS, known_since, order_seen, source_ids,
-                     source_info)
+from vendors import (CANARY_KINDS, HOLDINGS, SUPPLIERS, VENDORS, check_simulation_address, known_since,
+                     order_seen, source_ids, source_info)
 
 
 SMTP_HOST = "127.0.0.1"
@@ -485,6 +485,8 @@ def send_messages(planned, port=1025):
         raise ValueError("SMTP port must be between 1 and 65535")
     if not planned:
         return 0
+    for item in planned:  # check every recipient before anything is sent
+        check_simulation_address(item["record"]["email"])
     count = 0
     with smtplib.SMTP(SMTP_HOST, port, timeout=10) as smtp:
         for item in planned:
@@ -578,6 +580,8 @@ def send_notices(notices, port=1025):
         raise ValueError("SMTP port must be between 1 and 65535")
     if not notices:
         return 0
+    for item in notices:
+        check_simulation_address(item["record"]["email"])
     with smtplib.SMTP(SMTP_HOST, port, timeout=10) as smtp:
         for item in notices:
             smtp.send_message(build_notice(item), to_addrs=[item["record"]["email"]])

@@ -39,7 +39,7 @@ def sample_customers(count=40, seed=0):
             ordered = datetime.combine(registered + timedelta(days=5), time(12), tzinfo=timezone.utc)
             purchases.append(make_order(fake, rng, brand, ordered, kind, name, phone))
         customers.append({
-            "id": index + 1, "name": name, "email": f"ppc.{index}@gmail.com", "phone": phone,
+            "id": index + 1, "name": name, "email": f"canary{index}@yunmail.test", "phone": phone,
             "registration_date": registered.isoformat(), "vendor": brand, "kind": kind,
             "purchases": purchases,
         })

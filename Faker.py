@@ -35,10 +35,9 @@ from db import (
     read_registry,
 )
 import vendors
-from vendors import SUPPLIERS, VENDORS
+from vendors import CANARY_MAIL_DOMAINS, SUPPLIERS, VENDORS
 
 
-EMAIL_DOMAINS = ("gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com")
 
 
 def positive_int(value):
@@ -127,7 +126,9 @@ def make_customer(fake, rng, now, brands=None, starts=None, brand=None, kind=Non
     return {
         "name": name,
         "registration_date": registration_date.isoformat(),
-        "email": f"ppc.{fake.uuid4().replace('-', '')}@{rng.choice(EMAIL_DOMAINS)}",
+        # An ordinary-looking address in a reserved test domain: no real
+        # mailbox, and no pattern that marks it as a canary.
+        "email": f"{fake.user_name()}{rng.randint(10, 9999)}@{rng.choice(CANARY_MAIL_DOMAINS)}".lower(),
         "phone": phone,
         "purchases": purchases,
         "vendor": brand,

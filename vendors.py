@@ -135,6 +135,22 @@ def source_info(source_id):
     raise ValueError(f"unknown brand or supplier: {source_id}")
 
 
+# Simulated mail only goes to these reserved top-level domains (RFC 2606 and
+# RFC 6761), so no canary address can ever belong to a real mailbox. A real
+# deployment uses domains we own, with a catch-all mail server (DESIGN.md 2.1).
+RESERVED_TLDS = (".test", ".example", ".invalid", ".localhost")
+CANARY_MAIL_DOMAINS = ("yunmail.test", "lanpost.test", "inbox-tw.test")
+
+
+def check_simulation_address(address):
+    """Raise ValueError unless the address is in a reserved test domain."""
+    domain = str(address).rsplit("@", 1)[-1].strip().lower().rstrip(".")
+    if "@" not in str(address) or not domain.endswith(RESERVED_TLDS):
+        raise ValueError(f"refusing to use {address!r}: simulated mail only goes to reserved test domains "
+                         f"({', '.join(RESERVED_TLDS)}); regenerate the canaries with Faker.py")
+    return address
+
+
 def brand_ids():
     """Brand IDs in table order."""
     return tuple(VENDORS)
