@@ -278,6 +278,6 @@ python -m unittest discover -s tests -v
 
 照 [DESIGN.md](DESIGN.md) 的階段進行：
 
-1. **市場規模**：見 [docs/MARKET.md](docs/MARKET.md)（TAM / SAM / SOM、競品，全部附來源；目前不討論定價）。
+1. **市場規模**：見 [docs/MARKET.md](docs/MARKET.md)（潛在／可服務／可取得市場、競品，全部附來源；目前不討論定價）。
 2. **M6**：嚴苛條件實驗已完成（`Experiment.py`、[docs/EXPERIMENT.md](docs/EXPERIMENT.md)）；還沒做的是改寫話術和門檻敏感度。
 3. **簡報和 Demo 影片**（12/24 繳交）：簡報在 `docs/CanaryOrder_final.pptx`，Demo 腳本在 `docs/DEMO.md`。
