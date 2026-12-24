@@ -106,6 +106,16 @@ class IncidentTests(unittest.TestCase):
         self.assertIn("檢查品牌自家系統", titles)
         self.assertIn("同時詢問所有可能來源", titles)
 
+    def test_split_evidence_reads_as_separate_leaks(self):
+        item = {"kind": "split", "value": ["galaxymall"], "count": 1, "ruled_out": [],
+                "sources": ["platform-x"], "reason": "attacker"}
+        text = incidents.evidence_text(item)
+        self.assertIn("星河商城", text)
+        self.assertIn("雲帆開店", text)
+        self.assertIn("分開判斷", text)
+        self.assertIn("詐騙集團", text)
+        self.assertIn("日期", incidents.evidence_text(dict(item, reason="time")))
+
 
 class DashboardTests(unittest.TestCase):
     def tearDown(self):

@@ -145,6 +145,51 @@ class InferenceTests(unittest.TestCase):
             DetectSource.print_report(sources, {"messages": 1, "explained": 1, "contradictory": 0, "unknown": 0})
         self.assertIn("INCONSISTENT", output.getvalue())
 
+    def test_separate_brand_leaks_with_different_attackers_are_not_merged(self):
+        for seed in range(80):
+            _, scenario, planned, rows, _ = simulate(seed, self.customers, sources=["bluewhale", "galaxymall"])
+            attackers = {}
+            for item in planned:
+                attackers.setdefault(item["record"]["vendor"], set()).add(item["attacker"])
+            if len(attackers) == 2 and not (attackers["bluewhale"] & attackers["galaxymall"]):
+                break
+        else:
+            self.fail("no seed gave the two brands different attackers")
+        sources, _ = DetectSource.infer_sources(rows, self.customers)
+        self.assertFalse(any(s["source"] == "platform-x" and len(s["hit_brands"]) == 2 for s in sources), sources)
+        results, _ = DetectSource.evaluate_sources(sources, [scenario], delivered(planned))
+        self.assertTrue(all(row["status"] in ("top", "tied") for row in results), results)
+        splits = [item for s in sources for item in s["evidence_items"] if item["kind"] == "split"]
+        self.assertTrue(splits and splits[0]["sources"] == ["platform-x"], splits)
+
+    def test_shared_leak_checks_halve_wrong_sources_for_two_leaks(self):
+        # 20 canaries per brand, as in the experiment baseline; with very few
+        # canaries a missed brand is not unlikely enough to split a shared leak.
+        customers = sample_customers(count=100)
+
+        def wrong(checks):
+            DetectSource.CHECKS = checks
+            count = 0
+            for seed in range(40):
+                _, scenario, planned, rows, _ = simulate(seed, customers, leaks=2)
+                sources, _ = DetectSource.infer_sources(rows, customers)
+                results, _ = DetectSource.evaluate_sources(sources, [scenario], delivered(planned))
+                count += sum(row["status"] == "wrong" for row in results)
+            return count
+        try:
+            without, with_checks = wrong(()), wrong(("attacker", "time"))
+        finally:
+            DetectSource.CHECKS = ("attacker", "time")
+        self.assertGreater(without, 0)
+        self.assertLessEqual(with_checks * 2, without, (without, with_checks))
+
+    def test_a_real_shared_leak_is_not_split(self):
+        for seed in range(40):
+            _, _, planned, rows, _ = simulate(seed, self.customers, sources=["platform-x"])
+            sources, _ = DetectSource.infer_sources(rows, self.customers)
+            self.assertEqual(sources[0]["source"], "platform-x", seed)
+            self.assertFalse(any(item["kind"] == "split" for item in sources[0]["evidence_items"]), seed)
+
     def test_unreached_leak_is_not_scored(self):
         _, scenario, _, _, _ = simulate(1, self.customers, sources=["logistics-m"])
         results, _ = DetectSource.evaluate_sources([], [scenario], set())

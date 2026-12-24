@@ -133,7 +133,15 @@ python Experiment.py --runs 100 --out docs/EXPERIMENT.md
 
 `Experiment.py` measures source inference under harsher conditions (attackers
 mailing only part of a list, two or three leaks at once, fewer canaries per
-kind) without Mailpit, and writes the table used on slide 9.
+kind) without Mailpit, and writes the table used on slide 11.
+
+```bash
+python BrandsExperiment.py --runs 400 --out docs/EXPERIMENT_BRANDS.md
+```
+
+`BrandsExperiment.py` grows the number of brands from 5 to 40 (same 6 suppliers,
+20 canaries per brand) and measures how often the true source is found, split by
+supplier leaks and brand leaks. It writes the numbers used on slide 12.
 
 `Dashboard.py` is the Chinese dashboard for brand owners: incident overview,
 incident detail with evidence, time window, recommended actions and a
@@ -227,7 +235,11 @@ with its payment method excludes logistics; a gift recipient's name excludes
 payment; the buyer's name on a gift excludes logistics). Quoting an order a
 party never handled rules it out. Sources are then chosen greedily, the one
 explaining most remaining messages first, which prefers one shared supplier
-over several brand leaks. Sources explaining exactly the same messages are
+over several brand leaks. A shared supplier must fit every hit brand: one leak
+gives every brand the same list, cut off on the same day, to the same
+attackers, so if an attacker group (DetectSender.py) that mailed one brand
+mailed none of another's canaries, or a brand's hits stop well before the leak
+date the others imply, that brand is explained separately. Sources explaining exactly the same messages are
 listed as indistinguishable. The leak window is per role (the platform knew a
 canary from registration, payment from payment, logistics from shipping).
 Brands that use the inferred supplier but have no hit yet get a cross-brand
@@ -235,8 +247,9 @@ alert. Alerts are never proof: a brand holds all of its own data, so its own
 canaries cannot rule it out, and hits at brands sharing a supplier look the same
 as separate leaks at each, which the report always says. In simulation the
 evidence never ruled out the true source (180 runs), a single leak was always
-inferred or tied, and with several simultaneous leaks the simplest explanation
-was often wrong.
+inferred or tied, and with several simultaneous leaks the shared-leak check cut
+wrong sources from 20% to 6% (2 leaks) and from 51% to 22% (3 leaks); see
+docs/EXPERIMENT.md.
 
 `DetectLeak.py` matches each captured message's recipient to the canary table
 and reports, per vendor: canaries hit, leaked fields seen in the mail (email,

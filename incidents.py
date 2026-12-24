@@ -68,6 +68,10 @@ def evidence_text(item):
         return f"{item['count']} 封信引用了某一方從沒經手的訂單：排除{ruled_out}"
     brands = "、".join(brand_name(b) for b in item["value"])
     sources = "、".join(source_label(s) for s in item["sources"])
+    if item["kind"] == "split":
+        why = ("寄到其他品牌的詐騙集團，完全沒寄到這裡的誘餌" if item.get("reason") == "attacker"
+               else "這裡被打到的誘餌，停在比其他品牌更早的日期")
+        return f"{brands} 不像和其他品牌是同一起外洩（{why}），所以不算進 {sources} 的外洩，分開判斷"
     return f"{item['count']} 個品牌被打到（{brands}），只有 {sources} 能用一次外洩解釋全部"
 
 

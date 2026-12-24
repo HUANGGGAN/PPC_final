@@ -14,12 +14,20 @@ canary table and what captured mail shows (never the X-PPC-* ground truth):
    Quoting an order a party never handled rules that party out.
 3. Shared suppliers: when several brands are hit, a supplier they all use
    explains every hit with one leak.
+4. Does one shared leak fit? One leak gives every brand the same list, cut
+   off on the same day, to the same attackers. If an attacker group
+   (DetectSender.py) that mailed one brand mailed none of another hit brand's
+   canaries, or a brand's hits stop well before the leak date the others
+   imply, one leak is unlikely (shared_leak_fit); the brands that do not fit
+   are explained separately. This needs enough canaries per brand to show,
+   and assumes an attacker mails across the whole list it bought.
 
 Each hit message leaves a set of candidate sources. The sources are chosen
 greedily: the source that explains the most remaining messages first, until
 every message is explained. This prefers one shared supplier over several
-separate brand leaks (the simplest explanation), which can be wrong when
-unrelated leaks happen at the same time. Sources that explain exactly the same
+separate brand leaks (the simplest explanation), unless check 4 says one
+leak does not fit; with unrelated leaks at the same time it can still be wrong
+(Experiment.py measures how often). Sources that explain exactly the same
 messages cannot be told apart and are listed as alternatives; the one used by
 fewest brands is listed first.
 
@@ -47,6 +55,7 @@ from DetectLeak import (DEFAULT_TRUTH_LOG, _day, _message_text, delivered_pairs,
                         load_truth, quoted_purchases)
 from db import (DEFAULT_CUSTOMERS_DB, DEFAULT_EMAILS_DB, all_messages, ground_truth_headers, load_customers,
                 load_registry)
+from DetectSender import canary_phones, group_senders
 import legitimate
 from vendors import (CANARY_KINDS, ROLES, VENDORS, brand_ids, holders, known_since, order_seen,
                      source_for, source_ids, source_info)
@@ -126,7 +135,7 @@ def _role_names(roles):
     return ", ".join(sorted(roles, key=ROLES.index))
 
 
-def _describe(source, covered, alternatives, items, customers):
+def _describe(source, covered, alternatives, items, customers, rejected=()):
     role, name, affected = source_info(source)
     hits = [items[i] for i in covered]
     hit_brands = sorted({e["brand"] for e in hits}, key=brand_ids().index)
@@ -159,6 +168,15 @@ def _describe(source, covered, alternatives, items, customers):
         evidence_items.append({"kind": "shared", "value": hit_brands, "count": len(hit_brands),
                                "ruled_out": [], "sources": [source] + alternatives})
 
+    for split in rejected:
+        reason = ("an attacker that mailed one brand mailed none of another's canaries"
+                  if split["reason"] == "attacker" else
+                  "one brand's canaries stop earlier than the leak date the others imply")
+        evidence.append(f"one leak at {split['source']} does not fit hits at {', '.join(split['dropped'])}: "
+                        f"{reason} (chance {split['chance']:.1%}); treated as separate leaks")
+        evidence_items.append({"kind": "split", "value": split["dropped"], "count": len(split["dropped"]),
+                               "ruled_out": [], "sources": [split["source"]], "reason": split["reason"]})
+
     # A brand holds all of its own data, so its own canaries can never rule it
     # out, and hits at brands sharing a supplier look the same as separate
     # leaks at each of them. Every alert therefore says what it rests on.
@@ -189,6 +207,98 @@ def _describe(source, covered, alternatives, items, customers):
     }
 
 
+# One leak at a shared supplier must fit every hit brand. Below this chance the
+# hits are treated as separate leaks instead (see shared_leak_fit).
+ALPHA = 0.01
+CHECKS = ("attacker", "time")  # which patterns shared_leak_fit tests
+
+
+def shared_leak_fit(source, covered, items, customers):
+    """How well one leak at source explains these hits at several brands.
+
+    Returns (chance, reason, brand): the chance of the least likely pattern
+    under one leak, why, and at which brand; (1.0, None, None) when nothing
+    looks wrong. One leak gives every brand the same list, with the same cutoff
+    date, to the same attackers. Two patterns are unlikely under that:
+
+    - attacker: an attacker group (DetectSender) that mailed canaries at one
+      brand mailed none of a hit brand's exposed canaries of the same kinds;
+    - time: canaries that the supplier held after a brand's last hit, but
+      before the leak date that the other brands imply, were all missed.
+
+    Each attacker mails some share r of the list, so missing n canaries has
+    chance (1 - r) ** n. Partial or sparse mailing lowers r and so weakens the
+    check, which then keeps the shared leak.
+    """
+    role, _, _ = source_info(source)
+    hits = [items[i] for i in covered]
+    brands = sorted({e["brand"] for e in hits})
+    if len(brands) < 2:
+        return 1.0, None, None
+    cutoff = max(e["candidates"][source] for e in hits)
+    kinds = {e["customer"].get("kind") for e in hits}
+    since = {}
+    for customer in customers:
+        if customer.get("vendor") in brands and customer.get("kind") in kinds:
+            day = known_since(customer, role)
+            if day and day <= cutoff:
+                since[customer["id"]] = (customer["vendor"], customer.get("kind"), day)
+    hit_ids = {e["customer"]["id"] for e in hits}
+    worst = (1.0, None, None)
+
+    def consider(chance, reason, brand):
+        nonlocal worst
+        if chance < worst[0]:
+            worst = (chance, reason, brand)
+
+    # Attacker groups: every group should reach every hit brand.
+    by_group = {}
+    for e in hits:
+        by_group.setdefault(e["group"], []).append(e)
+    for group_hits in (by_group.values() if "attacker" in CHECKS else ()):
+        group_ids = {e["customer"]["id"] for e in group_hits}
+        group_kinds = {e["customer"].get("kind") for e in group_hits}
+        pool = [cid for cid, (_, kind, _) in since.items() if kind in group_kinds]
+        share = len(group_ids & set(pool)) / len(pool) if pool else 0
+        reached = {e["brand"] for e in group_hits}
+        for brand in brands:
+            if brand not in reached:
+                missed = sum(1 for cid in pool if since[cid][0] == brand)
+                consider((1 - share) ** missed, "attacker", brand)
+
+    # Time: no brand should miss everything between its last hit and the cutoff.
+    share = len(hit_ids & set(since)) / len(since) if since else 0
+    for brand in (brands if "time" in CHECKS else ()):
+        last = max(e["candidates"][source] for e in hits if e["brand"] == brand)
+        missed = sum(1 for cid, (vendor, _, day) in since.items()
+                     if vendor == brand and day > last and cid not in hit_ids)
+        consider((1 - share) ** missed, "time", brand)
+    return worst
+
+
+def _fitting_coverage(source, covered, items, customers):
+    """The hits one leak at source can explain, and the split that removed the rest.
+
+    Starts from the brand with the most hits and adds brands while the shared
+    leak still fits (shared_leak_fit at least ALPHA).
+    """
+    chance, reason, _ = shared_leak_fit(source, covered, items, customers)
+    if chance >= ALPHA:
+        return covered, None
+    by_brand = {}
+    for index in covered:
+        by_brand.setdefault(items[index]["brand"], set()).add(index)
+    order = sorted(by_brand, key=lambda b: (-len(by_brand[b]), brand_ids().index(b)))
+    kept = set(by_brand[order[0]])
+    for brand in order[1:]:
+        trial = kept | by_brand[brand]
+        if shared_leak_fit(source, trial, items, customers)[0] >= ALPHA:
+            kept = trial
+    dropped = sorted({items[i]["brand"] for i in covered} - {items[i]["brand"] for i in kept},
+                     key=brand_ids().index)
+    return kept, {"source": source, "dropped": dropped, "reason": reason, "chance": chance}
+
+
 def infer_sources(messages, customers):
     """Return (sources, summary): the inferred leak sources, most messages first."""
     hits, unknown = find_canary_hits(messages, customers)
@@ -200,20 +310,34 @@ def infer_sources(messages, customers):
                  "received": _day(message["received_at"]), **message_evidence(message, customer)}
         (items if entry["candidates"] else unexplained).append(entry)
 
+    # Attacker groups from sending infrastructure (headers and links only).
+    groups = group_senders([e["message"] for e in items], canary_phones(customers))
+    for number, group in enumerate(groups):
+        for index in group:
+            items[index]["group"] = number
+
     remaining = set(range(len(items)))
     sources = []
     while remaining:
-        coverage = {}
+        coverage, splits = {}, {}
         for index in remaining:
             for source in items[index]["candidates"]:
                 coverage.setdefault(source, set()).add(index)
+        for source in list(coverage):
+            coverage[source], split = _fitting_coverage(source, coverage[source], items, customers)
+            if split:
+                splits[source] = split
         size = max(len(covered) for covered in coverage.values())
         best = sorted((s for s, covered in coverage.items() if len(covered) == size),
                       key=lambda s: (len(source_info(s)[2]), source_ids().index(s)))
         primary = best[0]
         covered = coverage[primary]
         alternatives = [s for s in best[1:] if coverage[s] == covered]
-        sources.append(_describe(primary, sorted(covered), alternatives, items, customers))
+        hit_brands = {items[i]["brand"] for i in covered}
+        # Shared leaks this choice rejected: they would have explained these hits too.
+        rejected = [split for split in splits.values()
+                    if hit_brands & set(source_info(split["source"])[2])]
+        sources.append(_describe(primary, sorted(covered), alternatives, items, customers, rejected))
         remaining -= covered
     summary = {"messages": len(messages), "explained": len(items),
                "contradictory": len(unexplained), "unknown": len(unknown)}
